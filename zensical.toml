@@ -42,6 +42,10 @@ nav = [
         "development_guide.md",
         "contributing.md",
         "acknowledgements.md"
+    ] },
+    { Explorations = [
+        "explorations/index.md",
+        "explorations/EXP-0001-controlled-combine/index.md"
     ] }
 ]
 
