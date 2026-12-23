@@ -1,3 +1,5 @@
+import pytest
+
 from mappingtools.operators import combine
 from mappingtools.resolvers import DecisionMetric, NumericResolver, Resolver
 
@@ -274,4 +276,101 @@ def test_change_count_metric_of_method():
 
     change_count_tree_side_0 = DecisionMetric.CHANGE_COUNT.of(combined, 0)
     assert change_count_tree_side_0 == {"a": 0, "b": 0, "c": [0, MISSING]}
+
+
+def test_combine_metrics_accepts_non_list_iterables():
+    # Arrange
+    t1 = {'a': 1, 'b': 2}
+    t2 = {'a': 99, 'c': 3}
+    expected_combined, expected_metrics = combine(
+        t1, t2, Resolver.LAST, [DecisionMetric.PROVENANCE, DecisionMetric.AUDIT]
+    )
+
+    # Act / Assert
+    for metrics_arg in (
+        (DecisionMetric.PROVENANCE, DecisionMetric.AUDIT),
+        {DecisionMetric.PROVENANCE, DecisionMetric.AUDIT},
+        (m for m in (DecisionMetric.PROVENANCE, DecisionMetric.AUDIT)),
+    ):
+        combined, metrics = combine(t1, t2, Resolver.LAST, metrics_arg)
+        assert combined == expected_combined
+        assert metrics == expected_metrics
+
+    for invalid_metrics in ('AUDIT', 123, DecisionMetric.AUDIT):
+        with pytest.raises(TypeError, match='decision_metrics'):
+            combine(t1, t2, Resolver.LAST, invalid_metrics)
+
+
+def test_combine_metrics_both_missing():
+    # Arrange
+    from mappingtools.typing import MISSING
+    metric_list = [DecisionMetric.PROVENANCE, DecisionMetric.CHANGELOG, DecisionMetric.CHANGE_COUNT]
+
+    # Act
+    root_combined, root_metrics = combine(MISSING, MISSING, Resolver.LAST, metric_list)
+    dict_combined, dict_metrics = combine({'a': MISSING}, {'a': MISSING}, Resolver.LAST, metric_list)
+    list_combined, list_metrics = combine([MISSING], [MISSING], Resolver.LAST, metric_list)
+
+    # Assert
+    assert root_combined is MISSING
+    assert root_metrics == {m.name: MISSING for m in metric_list}
+    assert dict_combined == {}
+    assert dict_metrics == {m.name: {} for m in metric_list}
+    assert list_combined == [MISSING]
+    assert list_metrics == {m.name: [MISSING] for m in metric_list}
+
+
+def test_combine_metrics_distinguishes_bool_and_int():
+    # Arrange
+    t1 = {'flag': True, 'zero': False}
+    t2 = {'flag': 1, 'zero': 0}
+    all_metrics = [
+        DecisionMetric.AUDIT,
+        DecisionMetric.CHANGELOG,
+        DecisionMetric.CHANGE_COUNT,
+        DecisionMetric.CONFLICT_COUNT,
+        DecisionMetric.PROVENANCE,
+    ]
+
+    # Act
+    combined, metrics = combine(t1, t2, Resolver.LAST, all_metrics)
+
+    # Assert
+    assert combined == {'flag': 1, 'zero': 0}
+    assert metrics['AUDIT'] == {
+        'flag': 'conflict: `True` vs `1` -> `1`',
+        'zero': 'conflict: `False` vs `0` -> `0`',
+    }
+    assert metrics['CHANGELOG'] == {'flag': 'updated', 'zero': 'updated'}
+    assert metrics['CHANGE_COUNT'] == {'flag': 1, 'zero': 1}
+    assert metrics['CONFLICT_COUNT'] == {'flag': 1, 'zero': 1}
+    assert metrics['PROVENANCE'] == {'flag': 1, 'zero': 1}
+
+
+def test_combine_metrics_container_identity_before_equality():
+    # Arrange
+    class EqualToDictSpy:
+        def __init__(self):
+            self.eq_calls = 0
+
+        def __eq__(self, other):
+            self.eq_calls += 1
+            return other == {'b': 1}
+
+    spy = EqualToDictSpy()
+    t1 = {'a': spy}
+    t2 = {'a': {'b': 1}}
+
+    # Act
+    combined, metrics = combine(t1, t2, Resolver.LAST, [DecisionMetric.PROVENANCE])
+    fresh_combined, fresh_metrics = combine(
+        t1, t2, lambda _first, second: dict(second), [DecisionMetric.PROVENANCE]
+    )
+
+    # Assert
+    assert combined == {'a': {'b': 1}}
+    assert metrics['PROVENANCE'] == {'a': {'b': 1}}
+    assert spy.eq_calls == 0
+    assert fresh_combined == {'a': {'b': 1}}
+    assert fresh_metrics['PROVENANCE'] == {'a': {'b': 1}}
 

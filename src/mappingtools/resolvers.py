@@ -21,6 +21,11 @@ except ImportError:  # pragma: no cover
 
 # region Resolvers
 
+def _is_same_value(first: Any, second: Any) -> bool:
+    """Compare two values with exact type matching (prevents True == 1 and int/float conflation)."""
+    return type(first) is type(second) and first == second
+
+
 def _all_resolver(first: Any, last: Any) -> Any:
     """Keep both values as a tuple in a conflict.
     If either value is already a tuple, we will not nest it further but just combine them into a single flat tuple."""
@@ -84,7 +89,7 @@ def _prefer_last_resolver(first: Any, last: Any) -> Any:
 
 def _strict_resolver(first: Any, last: Any) -> Any:
     """Return the value if both are identical, otherwise raise a ValueError."""
-    if first == last:
+    if _is_same_value(first, last):
         return first
     raise ValueError(f"Strict conflict detected at leaf. Old: {first}, New: {last}")
 
@@ -205,7 +210,7 @@ class DecisionMetricOperator(Protocol):
 def _audit_metric(t1: Any, t2: Any, resolved: Any) -> str:
     if t1 is MISSING or t2 is MISSING:
         return "clean"
-    if t1 == t2:
+    if _is_same_value(t1, t2):
         return "clean"
     return f"conflict: `{t1}` vs `{t2}` -> `{resolved}`"
 
@@ -216,7 +221,7 @@ def _change_metric(t1: Any, t2: Any, resolved: Any) -> str:
         return "added"
     if t2 is MISSING:
         return "unchanged"
-    if resolved == t1:
+    if _is_same_value(resolved, t1):
         return "unchanged"
     return "updated"
 
@@ -225,13 +230,13 @@ def _conflict_count_metric(t1: Any, t2: Any, resolved: Any) -> int:
     """Count the number of conflict leaves in the tree."""
     if t1 is MISSING or t2 is MISSING:
         return 0
-    return 0 if t1 == t2 else 1
+    return 0 if _is_same_value(t1, t2) else 1
 
 def _change_count_metric(t1: Any, t2: Any, resolved: Any) -> int:
     """Count the number of changes of leaf values in the tree."""
     if t1 is MISSING:
         return 1
-    return 0 if resolved == t1 else 1
+    return 0 if _is_same_value(resolved, t1) else 1
 
 
 def _provenance_metric(t1: Any, t2: Any, resolved: Any) -> int | None:
@@ -242,9 +247,9 @@ def _provenance_metric(t1: Any, t2: Any, resolved: Any) -> int | None:
         return 1
     if t2 is MISSING:
         return 0
-    if type(resolved) is type(t1) and resolved == t1:
+    if _is_same_value(resolved, t1):
         return 0
-    if type(resolved) is type(t2) and resolved == t2:
+    if _is_same_value(resolved, t2):
         return 1
     return None
 

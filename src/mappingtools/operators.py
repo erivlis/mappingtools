@@ -41,7 +41,9 @@ def _combine(  # NOSOANR
         none_tree = DecisionMetric.nullify(t)
         return {k: deepcopy(none_tree) for k in metric_ops}
 
-    # 1) If one side is MISSING, the other wins unconditionally.
+    # 1) If both sides are MISSING, return MISSING consistently.
+    if t1 is MISSING and t2 is MISSING:
+        return (MISSING, dict.fromkeys(metric_ops, MISSING)) if collect else MISSING
     if t1 is MISSING:
         return (t2, metric_results(t2, 1)) if collect else t2
     if t2 is MISSING:
@@ -51,7 +53,7 @@ def _combine(  # NOSOANR
     if isinstance(t1, dict) and isinstance(t2, dict):
         combined = {}
         metrics = {name: {} for name in metric_ops} if collect else None
-        all_keys = set(t1.keys()) | set(t2.keys())
+        all_keys = dict.fromkeys(chain(t1, t2))
         for k in all_keys:
             res = _combine(t1.get(k, MISSING), t2.get(k, MISSING), op, metric_ops, collect)
             val = res[0] if collect else res
@@ -86,14 +88,16 @@ def _combine(  # NOSOANR
     # Check resolved container shape to prevent shape divergence
     if isinstance(resolved, (dict, list)):
         if collect:
-            if resolved is t1 or resolved == t1:
+            if resolved is t1:
                 return resolved, metric_results(resolved, 0)
-            elif resolved is t2 or resolved == t2:
+            if resolved is t2:
                 return resolved, metric_results(resolved, 1)
-            else:
-                return resolved, nullified_result(resolved)
-        else:
-            return resolved
+            if type(resolved) is type(t1) and resolved == t1:
+                return resolved, metric_results(resolved, 0)
+            if type(resolved) is type(t2) and resolved == t2:
+                return resolved, metric_results(resolved, 1)
+            return resolved, nullified_result(resolved)
+        return resolved
 
     if collect:
         res_metrics = {}
@@ -119,7 +123,7 @@ def combine(
         tree1: Tree[T] | Missing = MISSING,
         tree2: Tree[T] | Missing = MISSING,
         op: Combine | ResolverType = Resolver.LAST,
-        decision_metrics: list[DecisionMetric | Callable[[Any, Any, Any], Any]] = ...,
+        decision_metrics: Iterable[DecisionMetric | Callable[[Any, Any, Any], Any]] = ...,
 ) -> tuple[Tree[T] | Any, dict[str, Tree[Any] | Any]]:
     ...
 
@@ -128,7 +132,7 @@ def combine(
         tree1: Tree[T] | Missing = MISSING,
         tree2: Tree[T] | Missing = MISSING,
         op: Combine | ResolverType = Resolver.LAST,
-        decision_metrics: list[DecisionMetric | Callable[[Any, Any, Any], Any]] | None = None,
+        decision_metrics: Iterable[DecisionMetric | Callable[[Any, Any, Any], Any]] | None = None,
 ) -> Any:
     """
     Combines two trees using a binary operator `op` that resolves conflicts at the leaf nodes.
@@ -138,7 +142,7 @@ def combine(
         tree1: The first tree structure.
         tree2: The second tree structure.
         op: A resolver strategy or custom callable to handle conflicts. Defaults to Resolver.LAST.
-        decision_metrics: An optional list of DecisionMetric enums or custom callable metrics.
+        decision_metrics: An optional iterable of DecisionMetric enums or custom callable metrics.
 
     Returns:
         The combined tree structure if decision_metrics is None, otherwise a 2-tuple containing:
@@ -149,11 +153,18 @@ def combine(
         op = op.value
 
     metric_ops = {}
-    if decision_metrics is not None and isinstance(decision_metrics, list):
-        metric_ops = dict(
-            (v.name, v.value) if isinstance(v, DecisionMetric) else (getattr(v, "__name__", str(v)), v)
+    if decision_metrics is not None:
+        if not isinstance(decision_metrics, Iterable) or isinstance(decision_metrics, (str, bytes)):
+            raise TypeError(
+                f"'decision_metrics' must be an iterable of DecisionMetric or callables, "
+                f"got {type(decision_metrics).__name__}"
+            )
+        metric_ops = {
+            (v.name if isinstance(v, DecisionMetric) else getattr(v, '__name__', str(v))): (
+                v.value if isinstance(v, DecisionMetric) else v
+            )
             for v in decision_metrics
-        )
+        }
 
     collect = decision_metrics is not None
     return _combine(tree1, tree2, op, metric_ops, collect=collect)
