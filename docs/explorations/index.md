@@ -12,4 +12,4 @@ our governing principles, and open design questions.
 
 | EXP  | Title                                                                              | Status | Created    | Updated    | Related EPs                            | Link                                                   |
 |:-----|:-----------------------------------------------------------------------------------|:-------|:-----------|:-----------|:---------------------------------------|:-------------------------------------------------------|
-| 0001 | [Controlled Combine & Atom Equivalence](EXP-0001-controlled-combine/index.md)      | Concluded | 2026-12-21 | 2026-12-23 | TBD (references EP-002, EP-003, EP-004) | [index.md](EXP-0001-controlled-combine/index.md)       |
+| 0001 | [Controlled Combine & Atom Equivalence](EXP-0001-controlled-combine/index.md)      | Concluded | 2026-12-21 | 2026-12-23 | [EP-0005](../proposals/EP-0005-controlled-descent-combine.md), [EP-0006](../proposals/EP-0006-structural-equivalence-and-fingerprinting.md) | [index.md](EXP-0001-controlled-combine/index.md)       |

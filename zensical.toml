@@ -46,6 +46,10 @@ nav = [
     { Explorations = [
         "explorations/index.md",
         "explorations/EXP-0001-controlled-combine/index.md"
+    ] },
+    { Proposals = [
+        "proposals/EP-0005-controlled-descent-combine.md",
+        "proposals/EP-0006-structural-equivalence-and-fingerprinting.md"
     ] }
 ]
 

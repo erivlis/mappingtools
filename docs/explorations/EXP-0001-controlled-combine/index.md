@@ -13,7 +13,7 @@ icon: lucide/git-merge
 | **Type**        | Architectural & Research Exploration                  |
 | **Created**     | 2026-12-21                                            |
 | **Updated**     | 2026-12-23                                            |
-| **Related EPs** | References EP-002, EP-003, EP-004; Target EPs TBD     |
+| **Related EPs** | References EP-002, EP-003, EP-004; Produces [EP-0005](../../proposals/EP-0005-controlled-descent-combine.md), [EP-0006](../../proposals/EP-0006-structural-equivalence-and-fingerprinting.md) |
 
 ---
 
@@ -384,17 +384,18 @@ This exploration bridges three existing proposals without dragging in the experi
    - Three existing tests in `tests/operators/test_combine_with_metrics.py` (lines 109–160) intentionally change to
      reflect boundary decisions instead of mirroring winning container leaves.
    - `Resolver.VOID` deletions remain omitted from nested metric trees.
-   - Unilateral `MISSING` metric behavior over unary atom rules (Axes 1–3) must be decided explicitly in EP-005.
+   - Unilateral `MISSING` metric behavior over unary atom rules (Axes 1–3) must be decided explicitly in
+     [EP-0005](../../proposals/EP-0005-controlled-descent-combine.md).
 5. **Phased Rollout:**
    - **Phase 0 — Prerequisite `fix:` PR (Bucket 1, decoupled from EP design):** Preserve dict key insertion order
      (`dict.fromkeys(chain(t1, t2))`), accept non-`list` `Iterable`s for `decision_metrics` (and raise `TypeError` on
      invalid types), guard both-sides-`MISSING`, check container identity (`is`) before deep `==`, and enforce exact
      type matching (`type(a) is type(b)`) in `Resolver.STRICT` and built-in metrics.
-   - **Phase 1 — EP-005 (Controlled Descent for `combine()`):** `PathContext`, `stop_when`, rule combinators, Path A
-     boundary metrics, and `Resolver.MARK` nullification fix.
-   - **Phase 2 — EP-006 (Structural Equivalence & Fingerprinting):** `Equivalence`, `canonicalize()` / `fingerprint()` /
-     `equal()`, equivalence-aware `Resolver` & `DecisionMetric` factories, `NaN` policy, and unilateral cloning
-     decisions.
+   - **Phase 1 — [EP-0005](../../proposals/EP-0005-controlled-descent-combine.md) (Controlled Descent for `combine()`):**
+     `PathContext`, `stop_when`, rule combinators, Path A boundary metrics, and `Resolver.MARK` nullification fix.
+   - **Phase 2 — [EP-0006](../../proposals/EP-0006-structural-equivalence-and-fingerprinting.md) (Structural Equivalence
+     & Fingerprinting):** `Equivalence`, `canonicalize()` / `fingerprint()` / `equal()`, equivalence-aware `Resolver` &
+     `DecisionMetric` factories, `NaN` policy, and unilateral cloning decisions.
 
 ### EP-Level Details Remaining
 
@@ -416,6 +417,10 @@ This exploration bridges three existing proposals without dragging in the experi
 
 ### Related Proposals (in `docs/proposals/`)
 
+- `docs/proposals/EP-0005-controlled-descent-combine.md` — Draft EP for `PathContext`, `stop_when`, composable rules, and
+  decision-tree boundary metrics
+- `docs/proposals/EP-0006-structural-equivalence-and-fingerprinting.md` — Draft EP for `Equivalence`,
+  `canonicalize()` / `fingerprint()` / `equal()`, and equivalence-aware resolver/metric factories
 - `docs/proposals/EP-002_transformer_traversal_modes.md` — Type-based traversal mode overrides
 - `docs/proposals/EP-003_context_aware_traversal.md` — `TraversalContext` (`key`, `parent`, `lineage`, `depth`)
 - `docs/proposals/EP-004_decision_metrics.md` — Implemented nested decision metrics for `combine()`
