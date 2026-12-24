@@ -1,4 +1,4 @@
-# EP-001: Hybrid Recursive-Iterative Visitor for Robust Tree Traversal
+# EP-0001: Hybrid Recursive-Iterative Visitor for Robust Tree Traversal
 
 **Status:** Draft
 **Author:** Ariel

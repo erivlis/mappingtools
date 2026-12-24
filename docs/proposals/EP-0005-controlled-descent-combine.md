@@ -75,7 +75,7 @@ evaluated against the Council Framework:
 - **Falsifiability (Popper):** Every boundary axis, root-level stopping behavior, `Resolver.MARK` metric fidelity, and
   relational non-associativity case maps to explicit falsifiable tests.
 - **Consistency (Russell):**
-  - **Parentless `PathContext` over unary `TraversalContext`:** [EP-003](EP-003_context_aware_traversal.md)'s
+  - **Parentless `PathContext` over unary `TraversalContext`:** [EP-0003](EP-0003-context-aware-traversal.md)'s
     `TraversalContext(key, parent, lineage, depth)` assumes a single `parent`, which is ill-typed for binary `combine()`
     (two parents). A parentless `PathContext(lineage)` generalizes symmetrically to unary, binary, and N-ary operations.
   - **Pure `Lens` vs. composable `StopRule`s:** `Lens` is a single-focus optic obeying the Lens Laws over opaque
@@ -94,10 +94,11 @@ evaluated against the Council Framework:
   If heterogeneous per-field policies are needed later (e.g., unioning `'tags'` while last-wins-replacing `'coords'` in
   one pass), a context-aware `RouteResolver` can occupy the `op` slot while reusing the exact same `StopRule`
   predicates with zero throwaway design.
-- **Why Path A supersedes `EP-004-alt`:** Reframing nested metric trees to stop at decision boundaries fixes the
-  container-conflict erasure and `Resolver.MARK` bugs while preserving `combine()`'s signature and nested ergonomics —
-  avoiding the breaking flat-map schema change, mandatory subtree cloning, silent callback sandboxing, and experimental
-  `visitors` dependency bundled in the untracked `EP-004-alt` draft.
+- **Why Path A supersedes the flat-map metrics redesign alternative:** Reframing nested metric trees to stop at
+  decision boundaries fixes the container-conflict erasure and `Resolver.MARK` bugs while preserving `combine()`'s
+  signature and nested ergonomics — avoiding the breaking flat-map schema change, mandatory subtree cloning, silent
+  callback sandboxing, and experimental `visitors` dependency bundled in the earlier (now removed) flat-map redesign
+  draft.
 
 ## Specification
 
@@ -380,7 +381,7 @@ Minimum testing matrix for implementation:
 
 1. **Data-side wrapper (`Atom(x)`):** Pollutes JSON payloads, requires wrap/unwrap passes, and cannot express Axis 4
    relational rules (`t1['type'] != t2['type']`).
-2. **`TraversalModeRegistry`-only dispatch ([EP-002](EP-002_transformer_traversal_modes.md)):** Dispatches solely on
+2. **`TraversalModeRegistry`-only dispatch ([EP-0002](EP-0002-transformer-traversal-modes.md)):** Dispatches solely on
    Python `type`; cannot distinguish heterogeneous plain JSON `dict`s and `list`s (Axes 2, 3, and 4).
 3. **Expanding `Lens` into a stopping operator:** `Lens` stores opaque `(getter, setter)` closures and must satisfy the
    single-focus Lens Laws. Wildcards, depth caps, shape checks, and binary predicates do not fit `Lens`.
@@ -390,9 +391,10 @@ Minimum testing matrix for implementation:
 5. **Single policy callback returning `DESCEND | op` (Option D):** Conflates topology and algebra into one union return
    type and introduces ambiguity on whether the callback also runs on scalar leaves. Deferred in favor of Option C
    evolving to Option C+ (`RouteResolver` in the `op` slot) if heterogeneous per-field policies are needed.
-6. **Full `EP-004-alt` redesign:** Bundles breaking flat-map return shapes, a split `combine_with_audit()` function,
-   mandatory subtree cloning, silent callback sandboxing, and experimental `visitors` integration — unnecessary cost
-   once Path A decision-tree metrics solve the boundary problem directly.
+6. **Full flat-map metrics redesign alternative (previously drafted and removed):** Bundles breaking flat-map return
+   shapes, a split `combine_with_audit()` function, mandatory subtree cloning, silent callback sandboxing, and
+   experimental `visitors` integration — unnecessary cost once Path A decision-tree metrics solve the boundary problem
+   directly.
 
 ## Open Questions
 

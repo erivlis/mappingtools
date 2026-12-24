@@ -1,4 +1,4 @@
-# EP-003: Context-Aware Traversal for Transformers
+# EP-0003: Context-Aware Traversal for Transformers
 
 **Status:** Draft  
 **Author:** Antigravity  

@@ -1,4 +1,4 @@
-# EP-004: Decision Metrics for the `combine()` Operator
+# EP-0004: Decision Metrics for the `combine()` Operator
 
 **Status:** Implemented  
 **Author:** Antigravity  

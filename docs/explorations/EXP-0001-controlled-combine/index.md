@@ -13,7 +13,7 @@ icon: lucide/git-merge
 | **Type**        | Architectural & Research Exploration                  |
 | **Created**     | 2026-12-21                                            |
 | **Updated**     | 2026-12-23                                            |
-| **Related EPs** | References EP-002, EP-003, EP-004; Produces [EP-0005](../../proposals/EP-0005-controlled-descent-combine.md), [EP-0006](../../proposals/EP-0006-structural-equivalence-and-fingerprinting.md) |
+| **Related EPs** | References EP-0002, EP-0003, EP-0004; Produces [EP-0005](../../proposals/EP-0005-controlled-descent-combine.md), [EP-0006](../../proposals/EP-0006-structural-equivalence-and-fingerprinting.md) |
 
 ---
 
@@ -126,7 +126,7 @@ branch to merge recursively, or a singular Value Object?"). In real JSON payload
 
 #### The Four Axes of Atomicity
 
-`TraversalModeRegistry` (EP-002) dispatches strictly by Python `type`. That can mark custom classes or globally freeze
+`TraversalModeRegistry` (EP-0002) dispatches strictly by Python `type`. That can mark custom classes or globally freeze
 *every* `list`, but plain JSON payloads represent every struct as `dict` and every array as `list`. Complete descent
 control spans four orthogonal axes:
 
@@ -145,7 +145,7 @@ depend on whether they represent the same entity or union variant.
 | Option                                      | Mechanism                                                              | Pros                                                                                       | Cons                                                                                |
 |:--------------------------------------------|:-----------------------------------------------------------------------|:-------------------------------------------------------------------------------------------|:------------------------------------------------------------------------------------|
 | **A. Data-side wrapper (`Atom(x)`)**        | Wrap atomic subtrees in input data prior to calling `combine()`        | Works without changing traversal dispatch                                                  | Pollutes input schema; needs wrap/unwrap passes; cannot express Axis 4 rules        |
-| **B. Type registry only (EP-002)**          | Reuse `TraversalModeRegistry` inside `combine()`                       | Fast MRO cache; reuses existing primitive                                                  | Cannot distinguish heterogeneous plain JSON `dict` / `list` (Axes 2, 3, 4)          |
+| **B. Type registry only (EP-0002)**          | Reuse `TraversalModeRegistry` inside `combine()`                       | Fast MRO cache; reuses existing primitive                                                  | Cannot distinguish heterogeneous plain JSON `dict` / `list` (Axes 2, 3, 4)          |
 | **C. External boundary predicate (`stop_when`)** | Optional `(t1, t2, ctx) -> bool` callable + combinators (`/`, `&`, `\|`, `~`) | Keeps JSON pure; unifies all 4 axes (can wrap a registry); zero overhead when `None` | Requires lightweight path tracking when active |
 | **D. Policy dispatch (`DESCEND \| op`)** | Boundary callable returns either `DESCEND` or a scoped local resolver | Handles mixed policies (e.g., `"tags"` union, `"geo"` last-wins) in one pass | Higher cognitive load; blurs *topology* (where to stop) and *algebra* (how to merge) |
 
@@ -165,10 +165,10 @@ depend on whether they represent the same entity or union variant.
           ...
   ```
   `stop_when` is invoked only on matching traversable container pairs (`dict`/`dict` or `list`/`list`, never `MISSING`,
-  scalars, or mismatched container types). EP-003's `TraversalContext(key, parent, lineage, depth)` cannot be reused
+  scalars, or mismatched container types). EP-0003's `TraversalContext(key, parent, lineage, depth)` cannot be reused
   verbatim because it assumes a single unary `parent`, whereas binary `combine()` has two. A frozen, parentless
   `PathContext(lineage)` (with computed `depth`, `key`, and lazy `.lens`) works symmetrically across unary, binary, and
-  N-ary ops and avoids EP-003's `parent` reference-leak hazard.
+  N-ary ops and avoids EP-0003's `parent` reference-leak hazard.
 - **`Lens` vs. rule combinator boundary:** `Lens` remains a pure single-focus optic obeying the Lens Laws (opaque
   `(getter, setter)` closures cannot represent wildcards like `users[*].address`, depth caps, shapes, or relational
   checks). Composable stopping rules borrow `/` for vertical path composition (`At('users') / ANY / 'address'`) and pair
@@ -206,7 +206,7 @@ When a `dict` or `list` reaches conflict resolution as an atom, several existing
      materially from existing `Resolver.UNION`.
 - `NumericResolver.SUM` uses `operator.add`, which silently concatenates two lists and raises `TypeError` on dicts.
 - `Resolver.STRICT` relies on rigid Python `==`, with no way to tune order, case, or key sensitivity.
-- EP-004 nested metric trees mirror the output container shape and erase conflicts when `op(t1, t2)` returns a `dict`
+- EP-0004 nested metric trees mirror the output container shape and erase conflicts when `op(t1, t2)` returns a `dict`
   or `list`.
 
 ---
@@ -350,12 +350,12 @@ Under `docs/design_decisions.md` (*Namespace as Intent*: `collectors`, `operator
 
 This exploration bridges three existing proposals without dragging in the experimental `visitors` module:
 
-- **EP-002 (`TraversalModeRegistry`):** Subsumed as one input to Axis 1 (type-based atomicity).
-- **EP-003 (`TraversalContext`):** Unary `parent`-bearing design cannot be reused verbatim for binary `combine()`;
+- **EP-0002 (`TraversalModeRegistry`):** Subsumed as one input to Axis 1 (type-based atomicity).
+- **EP-0003 (`TraversalContext`):** Unary `parent`-bearing design cannot be reused verbatim for binary `combine()`;
   extract parentless `PathContext(lineage)` so unary, binary, and N-ary ops share one coordinate type.
-- **EP-004 / EP-004-alt (`DecisionMetric`):** Reframing EP-004 from mirroring the *output data tree* to mirroring the
-  *decision tree* (Path A) resolves atom-boundary and container-conflict metrics cleanly and supersedes `EP-004-alt`
-  for Controlled Combine.
+- **EP-0004 (`DecisionMetric`):** Reframing EP-0004 from mirroring the *output data tree* to mirroring the
+  *decision tree* (Path A) resolves atom-boundary and container-conflict metrics cleanly and avoids needing a
+  separate flat-map redesign alternative for Controlled Combine.
 
 ---
 
@@ -377,9 +377,9 @@ This exploration bridges three existing proposals without dragging in the experi
      digests (with pluggable hasher escape hatch such as `xxhash`/`blake3`).
    - `eq.equal(a, b)` — direct short-circuiting structural comparison (no upfront weight heuristic), using $O(k)$
      canonical/digest matching only inside unordered `SET`/`MULTISET` collections.
-4. **Decision-Tree Metrics (Path A, superseding `EP-004-alt`):** Reframe EP-004 so nested metric trees mirror the
-   *decision tree* (emitting a single metric entry at atom boundaries and container-returning conflicts instead of
-   re-entering winning containers), and let built-in metrics accept `Equivalence` just like `Resolver`. Accepted Path A
+4. **Decision-Tree Metrics (Path A, superseding the flat-map redesign alternative):** Reframe EP-0004 so nested metric
+   trees mirror the *decision tree* (emitting a single metric entry at atom boundaries and container-returning conflicts
+   instead of re-entering winning containers), and let built-in metrics accept `Equivalence` just like `Resolver`. Accepted Path A
    trade-offs:
    - Three existing tests in `tests/operators/test_combine_with_metrics.py` (lines 109–160) intentionally change to
      reflect boundary decisions instead of mirroring winning container leaves.
@@ -421,10 +421,8 @@ This exploration bridges three existing proposals without dragging in the experi
   decision-tree boundary metrics
 - `docs/proposals/EP-0006-structural-equivalence-and-fingerprinting.md` — Draft EP for `Equivalence`,
   `canonicalize()` / `fingerprint()` / `equal()`, and equivalence-aware resolver/metric factories
-- `docs/proposals/EP-002_transformer_traversal_modes.md` — Type-based traversal mode overrides
-- `docs/proposals/EP-003_context_aware_traversal.md` — `TraversalContext` (`key`, `parent`, `lineage`, `depth`)
-- `docs/proposals/EP-004_decision_metrics.md` — Implemented nested decision metrics for `combine()`
-- `docs/proposals/EP-004-alt_decision_metrics_redesign.md` — Local untracked reference draft (superseded for Controlled
-  Combine by Path A decision-tree metrics)
+- `docs/proposals/EP-0002-transformer-traversal-modes.md` — Type-based traversal mode overrides
+- `docs/proposals/EP-0003-context-aware-traversal.md` — `TraversalContext` (`key`, `parent`, `lineage`, `depth`)
+- `docs/proposals/EP-0004-decision-metrics.md` — Implemented nested decision metrics for `combine()`
 - `docs/proposals/reviews/EP-004_noether_review.md` — Local untracked symmetry review documenting container-conflict
   shape divergence

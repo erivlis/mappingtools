@@ -1,4 +1,4 @@
-# EP-002 Transformer Traversal Modes
+# EP-0002: Transformer Traversal Modes
 
 ## Backwards Compatibility
 
