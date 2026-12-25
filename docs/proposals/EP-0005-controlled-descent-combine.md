@@ -17,7 +17,7 @@ status: draft
 | **Status** | Draft |
 | **Type** | Standards Track |
 | **Created** | 2026-12-23 |
-| **Updated** | 2026-12-23 |
+| **Updated** | 2026-12-24 |
 
 ## Abstract
 
@@ -42,6 +42,13 @@ JSON-like payloads, that conflation produces corrupted merges:
   currently merges incompatible variant fields into `{'type': 'rect', 'r': 5, 'w': 3, 'h': 4}`.
 - **Whole-Value Sequences (`list`):** Coordinates `[x, y, z]` or roles `['admin', 'ops']` combined with `['viewer']`
   currently zip positionally into `['viewer', 'ops']`, destroying set/tuple semantics.
+- **Empty-Collection Duality & Metric Black Hole (`{}` / `[]`):** Today, empty collections are always treated as
+  zero-child internal branches (Monoid identity $\emptyset$), never as trivial terminal values:
+  - `combine({'tags': ['admin']}, {'tags': []}, op=Resolver.LAST)` descends into `(['admin'], [])` and returns
+    `['admin']` (and `FIRST([], ['admin'])` returns `['admin']`), preventing callers from expressing an explicit empty
+    collection as a winning reset/clear value.
+  - `combine({}, {'a': {}}, decision_metrics=[DecisionMetric.CHANGELOG, DecisionMetric.CHANGE_COUNT])` produces
+    `{'a': {}}` with no `'added'` marker and change count `0`, because descending into `{}` visits zero leaves.
 
 Meanwhile, existing container-returning conflict handling inside `_combine()` (`operators.py`) breaks decision metrics:
 
@@ -100,6 +107,35 @@ evaluated against the Council Framework:
   callback sandboxing, and experimental `visitors` dependency bundled in the earlier (now removed) flat-map redesign
   draft.
 
+### Inductive JSON Tree Taxonomy & Real-World Regimes
+
+Modeling JSON trees inductively clarifies why traversal needs composable presets rather than a single hardcoded policy:
+
+- **Trivial base cases (height $0$):** A scalar, an empty mapping (`{}`), or an empty sequence (`[]`).
+- **Non-trivial nodes (height $\ge 1$):** Non-empty collections split into two addressing flavors:
+  - **Mappings (explicit addressing, `k -> v`):** Elements align by key identity, so descending is usually right —
+    stopping only for coupled Value Objects, disjoint variants, or explicit empty resets.
+  - **Sequences (implicit addressing, `0, 1, ...`):** Positional zipping assumes index `i` in `t1` names the same entity
+    as index `i` in `t2`. That holds for fixed-slot vectors or aligned series, but rarely for tags, roles, or entity
+    arrays — making wholesale replacement or unioning the common case.
+- **Three real-world traversal regimes:**
+  1. **Deep Structural (`DEEP`, `stop_when=None`):** Current `combine()` default; descends into every `dict` and `list`
+     (tensors, aligned grids, recursive tree algebra).
+  2. **Mapping-Only / RFC 7396 (`StopRule.MAPPINGS_ONLY`):** Config and document trees (`OfType(list)`); descends into
+     all `dict`s and treats every `list` as atomic.
+  3. **Shallow / Entity Record (`StopRule.SHALLOW`):** DTOs, database rows, and REST resources (`MaxDepth(1)`); descends
+     into the root collection only and treats every nested collection as atomic unless explicitly opted in.
+- **Top-down `depth` vs. bottom-up `height` symmetry:** `MaxDepth(d)` bounds recursion downward from the root, whereas
+  `FlatCollection()` bounds upward from leaves (height $\le 1$: every element is trivial — scalar or empty collection),
+  unifying scalar lists (`['admin', 'ops']`) and flat Value Object mappings (`{'amount': 100, 'currency': 'USD'}`) under
+  one structural rule.
+- **Blacklist vs. whitelist closure law:** Blacklist stop-sets are **downward-closed** automatically (stopping at
+  `('user',)` stops everything beneath it). Whitelist descend-sets must be **upward-closed (ancestor-prefix-closed)**:
+  under `SHALLOW`, naive `MaxDepth(1) & ~At('user', 'profile')` stops at `('user',)` and never reaches `('user',
+  'profile')`. Opting into `('user', 'profile')` logically requires descending through `()` and `('user',)` while
+  keeping sibling `('user', 'address')` atomic — and distinguishing exact node opt-in (`At(...)`) from full subtree
+  opt-in (`Under(...)`).
+
 ## Specification
 
 ### 1. Module Placement
@@ -110,9 +146,10 @@ evaluated against the Council Framework:
 | `Container`, `StopPredicate` | `mappingtools.traversal` | Typed protocol for binary descent boundaries |
 | `ANY`, `StopRule` | `mappingtools.traversal` | Composable boundary rule base class and wildcard sentinel |
 | `OfType`, `FromRegistry` | `mappingtools.traversal` | Axis 1 (type-based) rules |
-| `At`, `AtKey`, `MaxDepth` | `mappingtools.traversal` | Axis 2 (path/depth) rules |
-| `HasKeys`, `ScalarList` | `mappingtools.traversal` | Axis 3 (shape/content) rules |
+| `At`, `Under`, `AtKey`, `MaxDepth` | `mappingtools.traversal` | Axis 2 (path/depth) rules |
+| `HasKeys`, `IsEmpty`, `FlatCollection`, `ScalarList` | `mappingtools.traversal` | Axis 3 (shape/content) rules |
 | `DiffKey` | `mappingtools.traversal` | Axis 4 (relational/binary) rule |
+| `StopRule.MAPPINGS_ONLY`, `StopRule.SHALLOW`, `StopRule.shallow(...)` | `mappingtools.traversal` | Real-world presets and prefix-closed whitelist factory |
 | `combine(..., *, stop_when=None)` | `mappingtools.operators` | Keyword-only stopping hook and decision-tree metrics |
 
 All symbols use standard domain and traversal terminology; zero runtime dependencies are added.
@@ -190,15 +227,35 @@ Built-in rules cover all four axes of atomicity:
 | **1. Type** | `OfType(*types)` | Stops when `isinstance(t1, types)` or `isinstance(t2, types)` (e.g., `OfType(list)`). |
 | **1. Type** | `FromRegistry(registry)` | Stops when `TraversalModeRegistry.resolve(...)` maps either container type to `TraversalMode.LEAF`. |
 | **2. Path / Depth** | `At(*segments)` | Matches exact `ctx.lineage`; supports `ANY` single-segment wildcard and vertical `/` chaining (`At('users') / ANY / 'address'`). |
+| **2. Path / Depth** | `Under(*segments)` | Matches `ctx.lineage` when equal to or nested beneath the segment prefix; supports `ANY` and `/` chaining (`Under('metadata')`, `Under('users') / ANY / 'settings'`). |
 | **2. Path / Depth** | `AtKey(*keys)` | Stops whenever `ctx.key in keys` at any depth (never matches root where `ctx.key is None`). |
 | **2. Path / Depth** | `MaxDepth(depth)` | Stops when `ctx.depth >= depth`. |
 | **3. Shape / Content** | `HasKeys(*keys)` | Stops when both are `dict`s and either contains all specified keys (Value Object shape detection). |
-| **3. Shape / Content** | `ScalarList()` | Stops when both are `list`s whose elements are all non-container scalars (not `dict` or `list`). |
+| **3. Shape / Content** | `IsEmpty()` | Stops when either container is empty (`not t1 or not t2`), switching `{}`/`[]` from Monoid identity semantics to explicit-value semantics. |
+| **3. Shape / Content** | `FlatCollection()` | Stops when both containers have structural height $\le 1$ (every element is trivial: a non-container scalar or an empty `dict`/`list`). |
+| **3. Shape / Content** | `ScalarList()` | Convenience alias for `OfType(list) & FlatCollection()` (lists containing only trivial elements). |
 | **4. Relational** | `DiffKey(key)` | Stops when both are `dict`s and `key` is present with unequal values (or present on only one side), handling discriminated unions. |
 
 Rules that inspect only one node (Axes 1–3) also expose `is_unary = True` and a helper
 `matches_unilateral(node: Container, ctx: PathContext) -> bool` so downstream unilateral metric traversal can opt in
 cleanly (see Open Questions).
+
+#### Traversal Presets & Whitelist Factory
+
+To cover the three real-world JSON regimes without breaking `combine()`'s default (`stop_when=None`):
+
+- **`StopRule.MAPPINGS_ONLY`** — `OfType(list)`. Descends into all `dict`s while treating all `list`s as atomic
+  (RFC 7396 config/document merge patch semantics).
+- **`StopRule.SHALLOW`** — `MaxDepth(1)`. Descends into the root collection only; every child collection is treated as
+  an atom (Entity / DTO / DB-row record semantics).
+- **`StopRule.shallow(*, descend_into: Iterable[At | Under] = ()) -> StopRule`** — Whitelist factory for shallow merges
+  with explicit opt-ins. Always descends at root (`depth == 0`) and computes automatic **ancestor-prefix closure** for
+  every `At` and `Under` rule (including `ANY` wildcards), opening every strict prefix while keeping all non-selected
+  sibling subtrees atomic:
+  - An `At(*segments)` entry opens any `lineage` matching `segments[:len(lineage)]` (so `At('user') / 'profile'` opens
+    `('user',)` and `('user', 'profile')`, while stopping at `('user', 'address')` and `('user', 'profile', 'bio')`).
+  - An `Under(*segments)` entry opens any `lineage` sharing the prefix up to `min(len(lineage), len(segments))` (so
+    `Under('metadata')` opens `('metadata',)` and every collection beneath it).
 
 ### 5. `combine()` Signature Update
 
@@ -348,6 +405,73 @@ class At(StopRule):
         return all(pat is ANY or pat == actual for pat, actual in zip(self.segments, ctx.lineage, strict=True))
 
 
+class Under(StopRule):
+    """Match a path lineage at or beneath a prefix with optional ANY wildcards."""
+
+    def __init__(self, *segments: Any) -> None:
+        self.segments = segments
+        super().__init__(self._matches)
+
+    def __truediv__(self, segment: Any) -> 'Under':
+        return Under(*self.segments, segment)
+
+    def _matches(self, _t1: Container, _t2: Container, ctx: PathContext) -> bool:
+        if len(ctx.lineage) < len(self.segments):
+            return False
+        return all(pat is ANY or pat == actual for pat, actual in zip(self.segments, ctx.lineage, strict=False))
+
+
+class IsEmpty(StopRule):
+    """Stop when either container is empty (explicit-value rather than identity semantics)."""
+
+    is_unary = True
+
+    def __init__(self) -> None:
+        super().__init__(lambda t1, t2, _ctx: not t1 or not t2)
+
+
+def _is_trivial(value: Any) -> bool:
+    if isinstance(value, (dict, list)):
+        return len(value) == 0
+    return True
+
+
+def _is_height_le_one(node: Container) -> bool:
+    items = node.values() if isinstance(node, dict) else node
+    return all(_is_trivial(item) for item in items)
+
+
+class FlatCollection(StopRule):
+    """Stop when both containers have structural height <= 1 (all elements trivial)."""
+
+    is_unary = True
+
+    def __init__(self) -> None:
+        super().__init__(lambda t1, t2, _ctx: _is_height_le_one(t1) and _is_height_le_one(t2))
+
+
+def _matches_prefix(segments: tuple[Any, ...], lineage: tuple[Any, ...], *, allow_descendants: bool) -> bool:
+    if not allow_descendants and len(lineage) > len(segments):
+        return False
+    limit = min(len(lineage), len(segments))
+    return all(pat is ANY or pat == actual for pat, actual in zip(segments[:limit], lineage[:limit], strict=True))
+
+
+def shallow(*, descend_into: Iterable[At | Under] = ()) -> StopRule:
+    """Build a prefix-closed shallow rule: descend at root and explicitly opted-in paths only."""
+    rules = tuple(descend_into)
+
+    def _should_stop(_t1: Container, _t2: Container, ctx: PathContext) -> bool:
+        if ctx.depth == 0:
+            return False
+        for rule in rules:
+            if _matches_prefix(rule.segments, ctx.lineage, allow_descendants=isinstance(rule, Under)):
+                return False
+        return True
+
+    return StopRule(_should_stop)
+
+
 class DiffKey(StopRule):
     """Stop when both dicts disagree on a discriminator key."""
 
@@ -366,8 +490,18 @@ class DiffKey(StopRule):
 
 Minimum testing matrix for implementation:
 
-- **Axis 1–4 rules:** `OfType`, `FromRegistry`, `At` (exact + `ANY` + `/` chaining), `AtKey`, `MaxDepth`, `HasKeys`,
-  `ScalarList`, `DiffKey` (missing discriminator on one side vs. differing values vs. `True`/`1` types).
+- **Axis 1–4 rules:** `OfType`, `FromRegistry`, `At` (exact + `ANY` + `/` chaining), `Under` (prefix + `ANY` + `/`
+  chaining), `AtKey`, `MaxDepth`, `HasKeys`, `IsEmpty`, `FlatCollection`, `ScalarList`, `DiffKey` (missing discriminator
+  on one side vs. differing values vs. `True`/`1` types).
+- **Empty-collection duality:** `combine({'tags': ['admin']}, {'tags': []}, op=Resolver.LAST)` and
+  `combine({'tags': []}, {'tags': ['admin']}, op=Resolver.FIRST)` both with default (`stop_when=None`) and with
+  `stop_when=IsEmpty()`.
+- **`FlatCollection` height boundary:** height-1 dicts/lists (including trivial `{}` / `[]` children) stop, whereas
+  height-2 nested structures descend.
+- **Presets & whitelist closure:** `StopRule.MAPPINGS_ONLY`, `StopRule.SHALLOW`, and
+  `StopRule.shallow(descend_into=[At('user') / 'profile', Under('metadata'), At('users') / ANY / 'profile'])` verifying
+  ancestor opening, sibling stopping, exact `At` stopping beneath `'profile'`, `Under` subtree descent, and wildcard
+  prefix closure.
 - **Boolean combinators:** `|`, `&`, `~`, short-circuit evaluation, and `StopRule.from_callable`.
 - **Root-level stopping:** `stop_when` returning `True` at `depth == 0`, `lineage == ()`.
 - **Decision-tree metrics:** Atomic `dict`/`list` conflicts report `CONFLICT_COUNT == 1` and conflict `AUDIT`;
@@ -395,19 +529,40 @@ Minimum testing matrix for implementation:
    shapes, a split `combine_with_audit()` function, mandatory subtree cloning, silent callback sandboxing, and
    experimental `visitors` integration — unnecessary cost once Path A decision-tree metrics solve the boundary problem
    directly.
+7. **Making `SHALLOW` (`MaxDepth(1)`) the global default of `combine()`:** Breaks backwards compatibility for existing
+   deep merges, collapses `combine(d1, d2, op=Resolver.LAST)` into Python's built-in `d1 | d2`, corrupts config/
+   namespace tree merges, and mishandles list-rooted entity payloads; exposed instead as opt-in presets
+   (`StopRule.SHALLOW` and `StopRule.shallow(...)`).
 
 ## Open Questions
 
-- [ ] **Unilateral `MISSING` metric descent over unary atoms:** When a `dict`/`list` matching a unary `stop_when` rule
-  (e.g., `AtKey('price')` or `OfType(list)`) exists on only one side, should unilateral metric traversal also stop at
-  that boundary (using `matches_unilateral`) so `price` emits a single `'added'` / `1` entry instead of per-field
-  leaves?
-- [ ] **Multi-segment wildcard (`...`) in `At`:** Should `At('a', ..., 'b')` be included in v1 or deferred until single-
-  segment `ANY` proves insufficient?
+- [ ] **Unilateral `MISSING` metric descent over unary atoms (and empty collections):** When a `dict`/`list` matching a
+  unary `stop_when` rule (e.g., `AtKey('price')`, `OfType(list)`, or `IsEmpty()`) exists on only one side, should
+  unilateral metric traversal also stop at that boundary (using `matches_unilateral`) so `price` or an empty `{}` emits
+  a single `'added'` / `1` entry instead of per-field leaves or zero leaves?
+- [ ] **Multi-segment wildcard (`...`) in `At` / `Under`:** Should `At('a', ..., 'b')` be included in v1 or deferred
+  until single-segment `ANY` proves insufficient?
 - [ ] **`merge()` parity:** Should `operators.merge()` remain a minimal fixed-semantics alias, or later expose
   `stop_when`?
+- [ ] **Unified `combine(..., stop_when=StopRule.SHALLOW)` vs. dedicated shallow entry point:** Should everything stay
+  unified under `combine(..., stop_when=...)` (adhering to *Mode vs. Type* / functional composition), or should the
+  library also expose a thin convenience alias for record-level shallow merges?
+- [ ] **Empty collections inside `FlatCollection` (height $\le 1$):** Should an empty `{}` or `[]` child count as a
+  trivial element (height $0$, so `{'amount': 100, 'tags': []}` satisfies `FlatCollection`), or should `FlatCollection`
+  require strictly non-container scalars?
+- [ ] **Empty collections in default metrics (`stop_when=None`):** Should
+  `combine({}, {'a': {}}, decision_metrics=[CHANGELOG, CHANGE_COUNT])` retain current empty-container behavior
+  (`{'a': {}}`, 0 leaves) unless `IsEmpty()` is passed, or emit a leaf metric entry for empty collections by default?
 
 ## Change Log
 
+* **2026-12-24:**
+    * Added inductive JSON tree taxonomy (trivial height-0 base cases, explicit Mapping vs. implicit Sequence
+      addressing, empty-collection duality and metric black hole, depth vs. height symmetry).
+    * Added `Under`, `IsEmpty`, `FlatCollection` (refining `ScalarList` as `OfType(list) & FlatCollection()`),
+      real-world presets (`StopRule.MAPPINGS_ONLY`, `StopRule.SHALLOW`), and prefix-closed whitelist factory
+      `StopRule.shallow(descend_into=...)`.
+    * Documented rejection of `SHALLOW` as `combine()`'s global default and added 3 open questions covering a shallow
+      convenience alias, empty children inside `FlatCollection`, and default empty-collection metrics.
 * **2026-12-23:**
     * Initial Draft synthesized from [EXP-0001](../explorations/EXP-0001-controlled-combine/index.md).
