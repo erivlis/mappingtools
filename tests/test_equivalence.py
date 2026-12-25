@@ -1,0 +1,410 @@
+import hashlib
+import math
+import time
+from collections import OrderedDict, defaultdict
+from decimal import Decimal
+from enum import IntEnum, StrEnum
+from typing import NamedTuple
+
+import pytest
+
+from mappingtools.equivalence import FORMAT_VERSION, Equivalence, SequenceMode
+from mappingtools.resolvers import AtomUnion
+from mappingtools.typing import MISSING
+
+
+class Point(NamedTuple):
+    x: int
+    y: int
+
+
+class ColorInt(IntEnum):
+    RED = 1
+
+
+class ColorStr(StrEnum):
+    RED = 'red'
+
+
+def _assert_oracle(eq: Equivalence, left, right, expected: bool) -> None:
+    assert eq.equal(left, right) is expected
+    assert eq.equal(right, left) is expected
+    assert (eq.canonicalize(left) == eq.canonicalize(right)) is expected
+    assert (eq.fingerprint(left) == eq.fingerprint(right)) is expected
+    assert eq.fingerprint_hex(left) == eq.fingerprint(left).hex()
+    assert eq.fingerprint_hex(right) == eq.fingerprint(right).hex()
+
+
+def test_format_version_constant():
+    # Arrange / Act / Assert
+    assert FORMAT_VERSION == 1
+
+
+@pytest.mark.parametrize(
+    ('eq', 'left', 'right', 'expected'),
+    [
+        (Equivalence.STRICT, True, 1, False),
+        (Equivalence.STRICT, False, 0, False),
+        (Equivalence.STRICT, True, 1.0, False),
+        (Equivalence.STRICT, 1, 1.0, False),
+        (Equivalence.JSON, True, 1, False),
+        (Equivalence.JSON, False, 0, False),
+        (Equivalence.JSON, 1, 1.0, True),
+        (Equivalence.JSON, 0, -0.0, True),
+        (Equivalence.STRICT, -0.0, 0.0, True),
+        (Equivalence.STRICT, float('nan'), float('-nan'), True),
+        (Equivalence.STRICT, float('inf'), float('-inf'), False),
+        (Equivalence.STRICT, float('inf'), float('inf'), True),
+        (Equivalence.STRICT, 2**53, 2**53 + 1, False),
+        (Equivalence.JSON, 2**53, 2**53 + 1, False),
+        pytest.param(Equivalence.STRICT, 10**5000, 10**5000, True, id='huge-int-pos-eq'),
+        pytest.param(Equivalence.STRICT, -10**5000, -10**5000, True, id='huge-int-neg-eq'),
+        pytest.param(Equivalence.STRICT, -10**5000, 10**5000, False, id='huge-int-sign-neq'),
+        (Equivalence.STRICT, 0, 0, True),
+        (Equivalence.STRICT, -1, -128, False),
+        (Equivalence.STRICT, -128, -129, False),
+        (Equivalence.STRICT, 127, 128, False),
+        (Equivalence.STRICT, b'abc', bytearray(b'abc'), True),
+        (Equivalence.STRICT, b'abc', 'abc', False),
+        (Equivalence.STRICT, {1, 2}, frozenset({1, 2}), False),
+        (Equivalence.JSON, {1, 2}, frozenset({1, 2}), True),
+        (Equivalence.STRICT, frozenset({True}), frozenset({1}), False),
+        (Equivalence.STRICT, [1, 2], (1, 2), False),
+        (Equivalence.JSON, [1, 2], (1, 2), True),
+        (Equivalence.STRICT, {'a': 1}, OrderedDict([('a', 1)]), False),
+        (Equivalence.JSON, {'a': 1}, OrderedDict([('a', 1)]), True),
+        (Equivalence.JSON, Point(1, 2), [1, 2], False),
+        (Equivalence.JSON, Point(1, 2), (1, 2), False),
+        (Equivalence.STRICT, Point(1, 2), Point(1, 2), True),
+        (Equivalence.STRICT, MISSING, MISSING, True),
+        (Equivalence.STRICT, MISSING, None, False),
+        (Equivalence.STRICT, AtomUnion([1, 2]), AtomUnion([2, 1]), True),
+        (Equivalence.JSON, AtomUnion([1, 2]), (1, 2), False),
+        (Equivalence.JSON, AtomUnion([1, 2]), [1, 2], False),
+        (
+            Equivalence(sequence_mode=SequenceMode.MULTISET),
+            ['a', 'b', 'a'],
+            ['b', 'a', 'a'],
+            True,
+        ),
+        (
+            Equivalence(sequence_mode=SequenceMode.MULTISET),
+            ['a', 'b', 'a'],
+            ['b', 'a'],
+            False,
+        ),
+        (
+            Equivalence(sequence_mode=SequenceMode.SET),
+            ['a', 'b', 'a'],
+            ['b', 'a'],
+            True,
+        ),
+        (
+            Equivalence(ordered_mappings=True),
+            {'a': 1, 'b': 2},
+            {'b': 2, 'a': 1},
+            False,
+        ),
+        (
+            Equivalence(ordered_mappings=False),
+            {'a': 1, 'b': 2},
+            {'b': 2, 'a': 1},
+            True,
+        ),
+        (
+            Equivalence(case_sensitive=False),
+            b'AbC',
+            b'abc',
+            False,
+        ),
+        (
+            Equivalence(case_sensitive=False),
+            {'K': 'Hello'},
+            {'k': 'hello'},
+            True,
+        ),
+        (
+            Equivalence(case_sensitive=False, key_case_sensitive=True),
+            {'K': 'Hello'},
+            {'k': 'hello'},
+            False,
+        ),
+        (
+            Equivalence(float_precision=2),
+            -0.0001,
+            0.0001,
+            True,
+        ),
+        (
+            Equivalence(float_precision=2, strict_numeric_types=False),
+            1.001,
+            1,
+            True,
+        ),
+        (
+            Equivalence(float_precision=0),
+            2.5,
+            2.0,
+            True,
+        ),
+        (
+            Equivalence(float_precision=0),
+            3.5,
+            4.0,
+            True,
+        ),
+        (
+            Equivalence(float_precision=2),
+            2.675,
+            round(2.675, 2),
+            True,
+        ),
+    ],
+)
+def test_oracle_invariant(eq, left, right, expected):
+    # Arrange / Act / Assert
+    _assert_oracle(eq, left, right, expected)
+
+
+def test_equivalence_kw_only_replace_hashable_and_validation():
+    # Arrange
+    eq = Equivalence.JSON.replace(case_sensitive=False, ignore_keys=['id'])
+
+    # Act / Assert
+    assert eq.case_sensitive is False
+    assert eq.strict_numeric_types is False
+    assert isinstance(hash(eq), int)
+
+    with pytest.raises(TypeError):
+        Equivalence(SequenceMode.SET)  # type: ignore[misc]
+    with pytest.raises(TypeError, match='sequence_mode'):
+        Equivalence(sequence_mode='set')  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match='ordered_mappings'):
+        Equivalence(ordered_mappings=1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match='key_case_sensitive'):
+        Equivalence(key_case_sensitive='no')  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match='not bool'):
+        Equivalence(float_precision=True)
+    with pytest.raises(ValueError, match='>= 0'):
+        Equivalence(float_precision=-1)
+    with pytest.raises(TypeError, match='not str/bytes'):
+        Equivalence(ignore_keys='id')
+    with pytest.raises(TypeError, match='iterable'):
+        Equivalence(ignore_keys=123)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match='normalizer'):
+        Equivalence(normalizer='bad')  # type: ignore[arg-type]
+
+
+def test_ignore_keys_ignore_none_and_duplicate_key_errors():
+    # Arrange
+    eq_ignore = Equivalence(ignore_keys={'Updated_At', 1}, key_case_sensitive=False)
+    eq_none = Equivalence(ignore_none_values=True)
+    eq_ci = Equivalence(key_case_sensitive=False)
+    eq_ci_none = Equivalence(key_case_sensitive=False, ignore_none_values=True)
+
+    # Act / Assert
+    _assert_oracle(
+        eq_ignore,
+        {'updated_at': 't1', 1: 'drop'},
+        {'UPDATED_AT': 't2'},
+        True,
+    )
+    _assert_oracle(eq_ignore, {True: 'keep'}, {}, False)
+    _assert_oracle(eq_ignore, {1.0: 'keep_f'}, {}, False)
+    _assert_oracle(eq_ignore, {True: 'a'}, {1: 'a'}, False)
+    _assert_oracle(eq_ignore, {1.0: 'a'}, {1: 'a'}, False)
+
+    _assert_oracle(eq_none, {'a': 1, 'b': None}, {'a': 1}, True)
+    _assert_oracle(eq_none, [1, None], [1], False)
+
+    for fn in (eq_ci.canonicalize, eq_ci.fingerprint, lambda d: eq_ci.equal(d, {})):
+        with pytest.raises(ValueError, match='Duplicate normalized mapping key'):
+            fn({'a': 1, 'A': 2})
+
+    # Colliding key dropped by ignore_none_values does not collide
+    _assert_oracle(eq_ci_none, {'a': 1, 'A': None}, {'a': 1}, True)
+
+    # OrderedDict (>16-byte qualname/module) under strict_container_types=True succeeds
+    od = OrderedDict([('a', 1)])
+    assert len(f"{type(od).__module__}.{type(od).__qualname__}") > 16
+    assert len(Equivalence.STRICT.fingerprint(od)) == 32
+
+    # defaultdict stays unmutated during equal()
+    dd = defaultdict(list, {'a': 1})
+    assert Equivalence.STRICT.equal(dd, {'b': 2}) is False
+    assert 'b' not in dd
+
+
+def test_normalizer_single_shot_and_none_filtering():
+    # Arrange
+    calls = 0
+
+    def copy_dict(value):
+        nonlocal calls
+        calls += 1
+        return dict(value) if isinstance(value, dict) else value
+
+    eq = Equivalence(normalizer=copy_dict)
+    eq_drop = Equivalence(
+        ignore_none_values=True,
+        normalizer=lambda v: None if v == 'DROP' else v,
+    )
+
+    # Act
+    digest = eq.fingerprint({'a': {'b': 1}})
+
+    # Assert
+    assert len(digest) == 32
+    assert calls > 0
+    _assert_oracle(eq_drop, {'a': 1, 'b': 'DROP'}, {'a': 1}, True)
+
+
+def test_diamond_dag_performance_and_parity():
+    # Arrange
+    shared: list = [1, 2]
+    for _ in range(50):
+        shared = [shared, shared]
+
+    # Small unrolled parity check
+    leaf_a = {'k': [1, 2]}
+    dag = [leaf_a, leaf_a]
+    unrolled = [{'k': [1, 2]}, {'k': [1, 2]}]
+
+    # Act
+    start = time.perf_counter()
+    dag_fp = Equivalence.STRICT.fingerprint(shared)
+    elapsed = time.perf_counter() - start
+
+    # Assert
+    assert len(dag_fp) == 32
+    assert elapsed < 1.0
+    assert Equivalence.STRICT.fingerprint(dag) == Equivalence.STRICT.fingerprint(unrolled)
+    assert Equivalence.STRICT.equal(dag, unrolled) is True
+
+
+def test_cycle_detection_including_normalizer_masking():
+    # Arrange
+    cyclic_list: list = []
+    cyclic_list.append(cyclic_list)
+    cyclic_dict: dict = {}
+    cyclic_dict['self'] = cyclic_dict
+
+    def mask_on_nested_value(value):
+        mask_on_nested_value.calls += 1
+        return None if mask_on_nested_value.calls >= 3 else value
+
+    mask_on_nested_value.calls = 0
+    eq_mask = Equivalence(ignore_none_values=True, normalizer=mask_on_nested_value)
+
+    # Act / Assert
+    for eq, obj in (
+        (Equivalence.STRICT, cyclic_list),
+        (Equivalence.STRICT, cyclic_dict),
+    ):
+        with pytest.raises(ValueError, match='Circular reference'):
+            eq.canonicalize(obj)
+        with pytest.raises(ValueError, match='Circular reference'):
+            eq.fingerprint(obj)
+        with pytest.raises(ValueError, match='Circular reference'):
+            eq.equal(obj, obj)
+
+    # Even when normalizer would return None on the nested cyclic value, _prepare_mapping catches the cycle first
+    with pytest.raises(ValueError, match='Circular reference'):
+        eq_mask.equal(cyclic_dict, {'self': 1})
+    mask_on_nested_value.calls = 0
+    with pytest.raises(ValueError, match='Circular reference'):
+        eq_mask.canonicalize(cyclic_dict)
+    mask_on_nested_value.calls = 0
+    with pytest.raises(ValueError, match='Circular reference'):
+        eq_mask.fingerprint(cyclic_dict)
+
+
+@pytest.mark.parametrize('unsupported', [Decimal('1.0'), ColorInt.RED, ColorStr.RED, object()])
+def test_unsupported_types_fail_closed_across_all_methods(unsupported):
+    # Arrange
+    eq = Equivalence.STRICT
+
+    # Act / Assert
+    with pytest.raises(TypeError, match='Unsupported type'):
+        eq.canonicalize(unsupported)
+    with pytest.raises(TypeError, match='Unsupported type'):
+        eq.fingerprint(unsupported)
+    with pytest.raises(TypeError, match='Unsupported type'):
+        eq.fingerprint_hex(unsupported)
+    for valid in (1, None, 'a', {'k': 1}):
+        with pytest.raises(TypeError, match='Unsupported type'):
+            eq.equal(valid, unsupported)
+        with pytest.raises(TypeError, match='Unsupported type'):
+            eq.equal(unsupported, valid)
+
+
+def test_digest_options_and_custom_hasher_factory():
+    # Arrange
+    eq = Equivalence.JSON
+    payload = {'a': 1, 'b': [2, 3]}
+
+    # Act
+    fp_16 = eq.fingerprint(payload, digest_size=16)
+    fp_sha256 = eq.fingerprint(payload, hasher=hashlib.sha256)
+    hex_sha256 = eq.fingerprint_hex(payload, hasher=hashlib.sha256)
+
+    # Assert
+    assert len(fp_16) == 16
+    assert len(fp_sha256) == 32
+    assert hex_sha256 == fp_sha256.hex()
+    assert fp_sha256 != eq.fingerprint(payload)
+
+    with pytest.raises(ValueError, match='together'):
+        eq.fingerprint(payload, digest_size=16, hasher=hashlib.sha256)
+    with pytest.raises(TypeError, match='callable'):
+        eq.fingerprint(payload, hasher='sha256')  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match='not bool'):
+        eq.fingerprint(payload, digest_size=True)
+    with pytest.raises(ValueError, match='between 1 and 64'):
+        eq.fingerprint(payload, digest_size=0)
+    with pytest.raises(ValueError, match='between 1 and 64'):
+        eq.fingerprint(payload, digest_size=65)
+
+
+def test_tiny_digest_size_duplicate_key_check_stays_exact():
+    # Arrange — digest_size=1 has 256 buckets, so 20 distinct unordered-container keys collide by pigeonhole
+    eq = Equivalence(sequence_mode=SequenceMode.SET)
+    mapping = {frozenset({i}): i for i in range(20)}
+
+    # Act
+    digest = eq.fingerprint(mapping, digest_size=1)
+
+    # Assert
+    assert len(digest) == 1
+
+
+@pytest.mark.parametrize(
+    ('eq', 'value', 'expected_hex'),
+    [
+        (Equivalence.STRICT, None, '99552de50adc536f9566a6f5e567223ba9a1fedf1cdac7beddd5d10840339773'),
+        (Equivalence.STRICT, False, '8c02479eed5536e72a4462ac4340e33510f3cdabeb4f991274d812f47fcb8daf'),
+        (Equivalence.STRICT, True, '95eb965981cf16e0950bcb5c56c33573e7d166f2e4cf27391936e19759b36209'),
+        (Equivalence.STRICT, 0, '40d05f857a7f70c80d5a123610c38f329f6c736b13e99db590a982077c1f3c40'),
+        (Equivalence.STRICT, -1, '8441a6380afe2c130d7f7fc6791722c7f7e95a0c4e732f8209b8235d4efd1018'),
+        (Equivalence.STRICT, 128, 'b9a132db65991bfa1512bf545c93b08a8efb324757be68535ef1990cb579194c'),
+        (Equivalence.STRICT, 0.0, 'cbec3f3eb5f81d19e0ef4b5fedab8f97817acff90def1de430cb4e28b76d9762'),
+        (Equivalence.STRICT, math.nan, '1eca275c00234aa362460618ffe1c02d8be7a3cb55d881f41a48b80420a231a0'),
+        (Equivalence.STRICT, 'hello', '8b2d424e8e8bb18b8f505e50c10bac4a578d5e6f7350ab400229da52f6c8d798'),
+        (Equivalence.STRICT, b'ab', '8a50a95237b0226578a41cf86fe3bc11705f3ef363b4d21b98dfadfb37143a70'),
+        (Equivalence.STRICT, MISSING, '6a906da3e900f7db073b1cca5bf32e8695b330a2a1f6b9f748d4491a6d098413'),
+        (Equivalence.STRICT, [1, 2], '20927b931d7cf4e8bab31cb831dcb2aba4cdaaf98bb24d3b6758b3343e8dd3dd'),
+        (Equivalence.JSON, [1, 2.0], 'b03efdf417a90770ceb655acc3d7d8b560b512b64d6e75292c0794aff35bfd8d'),
+        (Equivalence.JSON, {'b': 2, 'a': 1}, '5cb3678bc204d5da0884319f36c3f1189e5362e52a7171a60a8d03f2a5baa913'),
+        (
+            Equivalence(sequence_mode=SequenceMode.SET, strict_container_types=False),
+            ['b', 'a', 'a'],
+            'e068cc68cf6bbd3e68b4b0c6b483e281aac3b2d050879f50bdcccbfd52083531',
+        ),
+    ],
+)
+def test_golden_v1_digest_vectors(eq, value, expected_hex):
+    # Arrange / Act
+    actual_hex = eq.fingerprint_hex(value)
+
+    # Assert
+    assert actual_hex == expected_hex
