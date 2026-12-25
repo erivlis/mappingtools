@@ -2,7 +2,7 @@
 title: "EP-0005: Controlled Descent & Decision-Tree Metrics for combine()"
 description: "Add composable stop_when boundary predicates, parentless PathContext, and decision-tree boundary metrics to operators.combine()."
 icon: lucide/git-branch
-status: draft
+status: accepted
 ---
 
 # EP-0005: Controlled Descent & Decision-Tree Metrics for `combine()`
@@ -14,7 +14,7 @@ status: draft
 | **Author** | Eran Rivlis & Antigravity |
 | **Sponsor** | Eran Rivlis |
 | **Delegate** | The MappingTools Council |
-| **Status** | Draft |
+| **Status** | Accepted |
 | **Type** | Standards Track |
 | **Created** | 2026-12-23 |
 | **Updated** | 2026-12-25 |
@@ -810,6 +810,7 @@ All initial open questions were resolved by the 8-member MappingTools Council re
         guards, identity-first `_provenance_metric`, mutability/aliasing/containment contracts, `DecisionMetric.nullify()`
         disposition, and pre-EP-0006 limitations.
       * Resolved all 6 Open Questions and expanded Documentation Plan & Testing Matrix.
+    * Promoted `Draft` → `Review` → `Accepted` following the 8-member MappingTools Council review and Architect sign-off.
 * **2026-12-24:**
     * Added inductive JSON tree taxonomy (trivial height-0 base cases, explicit Mapping vs. implicit Sequence
       addressing, empty-collection duality, depth vs. height symmetry), presets, and initial open questions.

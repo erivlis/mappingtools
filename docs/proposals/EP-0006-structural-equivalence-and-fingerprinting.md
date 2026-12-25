@@ -2,7 +2,7 @@
 title: "EP-0006: Structural Equivalence, Canonicalization & Fingerprinting"
 description: "Introduce a lean, declarative Equivalence primitive providing short-circuiting equality, exact canonical keys, versioned streaming TLV fingerprints, and equivalence-aware Resolver and DecisionMetric integrations."
 icon: lucide/fingerprint
-status: draft
+status: accepted
 ---
 
 # EP-0006: Structural Equivalence, Canonicalization & Fingerprinting
@@ -14,7 +14,7 @@ status: draft
 | **Author** | Eran Rivlis & Antigravity |
 | **Sponsor** | Eran Rivlis |
 | **Delegate** | The MappingTools Council |
-| **Status** | Draft |
+| **Status** | Accepted |
 | **Type** | Standards Track |
 | **Created** | 2026-12-23 |
 | **Updated** | 2026-12-25 |
@@ -1511,5 +1511,6 @@ All initial open questions were resolved unanimously (8–0) by the MappingTools
         `PROVENANCE`, and unilateral `CHANGE_COUNT`).
       * Added complete executable Reference Implementation, end-to-end EP-0005 examples, Future Extensions (v1.1+),
         expanded adversarial testing matrix, and resolved all 3 Open Questions.
+    * Promoted `Draft` → `Review` → `Accepted` following the 8-member MappingTools Council review and Architect sign-off.
 * **2026-12-23:**
     * Initial Draft synthesized from [EXP-0001](../explorations/EXP-0001-controlled-combine/index.md).
