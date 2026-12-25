@@ -49,7 +49,12 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
       - name: Run codacy-coverage-reporter
-        uses: codacy/codacy-coverage-reporter-action@v1.3.0
+        # Pinned to post-v1.3.0 master commit: the v1.3.0 tag fetches get.sh from
+        # raw.githubusercontent.com, which gets rate-limited (429) on GH runners and
+        # pipes an XML error page into bash (syntax error). This commit fetches from
+        # coverage.codacy.com instead. See codacy/codacy-coverage-reporter-action#99.
+        # Bump to a release tag once one with the fix is published.
+        uses: codacy/codacy-coverage-reporter-action@6904bd01e29ada115135b5eca20125758ccae53b
         with:
           project-token: ${{ secrets.CODACY_PROJECT_TOKEN }}
           # or

@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mappingtools"
-version = "0.19.0"
+version = "0.19.1"
 authors = [
     { name = "Eran Rivlis", email = "eran@rivlis.info" },
 ]

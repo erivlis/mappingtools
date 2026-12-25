@@ -1,3 +1,9 @@
+## v0.19.1 (2026-12-25)
+
+### Fix
+
+- **operators**: fix combine key order, missing guard, metric iterables, and bool/int strictness (#6)
+
 ## v0.19.0 (2026-10-17)
 
 ### Feat
