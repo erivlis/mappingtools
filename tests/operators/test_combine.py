@@ -260,3 +260,42 @@ def test_combine_deep_nested_conflict():
             }
         }
     }
+
+
+def test_combine_preserves_dict_key_order():
+    # Arrange
+    t1 = {'z': 1, 'a': {'y': 10, 'x': 20}, 'm': 3}
+    t2 = {'b': 2, 'a': {'w': 30, 'y': 99}, 'c': 4}
+
+    # Act
+    result = combine(t1, t2, op=Resolver.LAST)
+
+    # Assert
+    assert list(result.keys()) == ['z', 'a', 'm', 'b', 'c']
+    assert list(result['a'].keys()) == ['y', 'x', 'w']
+
+
+@pytest.mark.parametrize(
+    ('left', 'right'),
+    [
+        (True, 1),
+        (False, 0),
+        (True, 1.0),
+        (1, 1.0),
+    ],
+)
+def test_combine_strict_distinguishes_bool_and_int(left, right):
+    # Arrange / Act / Assert
+    with pytest.raises(ValueError, match='Strict conflict detected'):
+        combine({'v': left}, {'v': right}, op=Resolver.STRICT)
+
+    assert combine({'v': True}, {'v': True}, op=Resolver.STRICT) == {'v': True}
+    assert combine({'v': False}, {'v': False}, op=Resolver.STRICT) == {'v': False}
+
+
+def test_combine_both_missing():
+    # Arrange / Act
+    result = combine(MISSING, MISSING)
+
+    # Assert
+    assert result is MISSING
