@@ -1,8 +1,23 @@
 import operator
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 
-from mappingtools.typing import MISSING, T, Tree
+from mappingtools.equivalence import Equivalence, _AtomUnionBase, _format_atom, _validate_eq, _validate_keep
+from mappingtools.typing import MISSING, Combine, T, Tree
+
+__all__ = [
+    'AtomUnion',
+    'BoundDecisionMetric',
+    'DecisionMetric',
+    'DecisionMetricOperator',
+    'LogicalResolver',
+    'NumericResolver',
+    'Resolver',
+    'ResolverType',
+]
 
 try:
     from enum import member
@@ -114,6 +129,181 @@ def _void_resolver(_: Any, __: Any) -> Any:
     return MISSING
 
 
+class AtomUnion(_AtomUnionBase):
+    """Immutable-interface, slotted union of distinct equivalence classes (not a tuple)."""
+
+    __slots__ = ('_entries', '_eq')
+    __hash__ = None  # type: ignore[assignment]
+
+    def __init__(self, items: Iterable[Any] = (), *, eq: Equivalence | None = None) -> None:
+        """Initialize an AtomUnion deduplicating `items` under `eq`.
+
+        Args:
+            items: Iterable of atoms to store as distinct equivalence classes.
+            eq: Optional Equivalence specification (defaults to `Equivalence.STRICT`).
+        """
+        resolved_eq = Equivalence.STRICT if eq is None else _validate_eq(eq)
+        entries: dict[tuple[Any, ...], Any] = {}
+        for item in items:
+            key = resolved_eq.canonicalize(item)
+            if key not in entries:
+                entries[key] = item
+        self._entries = entries
+        self._eq = resolved_eq
+
+    @classmethod
+    def _from_entries(cls, entries: dict[tuple[Any, ...], Any], eq: Equivalence) -> 'AtomUnion':
+        instance = cls.__new__(cls)
+        instance._entries = entries
+        instance._eq = eq
+        return instance
+
+    def __iter__(self) -> Iterator[Any]:
+        """Yield representative atoms in insertion order."""
+        return iter(self._entries.values())
+
+    def __len__(self) -> int:
+        """Return the number of distinct equivalence classes."""
+        return len(self._entries)
+
+    def __contains__(self, item: object) -> bool:
+        """Check membership in O(1) using the union's Equivalence relation."""
+        return self._eq.canonicalize(item) in self._entries
+
+    def __eq__(self, other: object) -> bool:
+        """Compare two AtomUnions by order-insensitive strict multiset equality."""
+        if type(other) is not AtomUnion:
+            return NotImplemented
+        if len(self._entries) != len(other._entries):
+            return False
+        strict = Equivalence.STRICT
+        return Counter(strict.canonicalize(v) for v in self._entries.values()) == Counter(
+            strict.canonicalize(v) for v in other._entries.values()
+        )
+
+    def __repr__(self) -> str:
+        """Return a bounded representation of the representative atoms."""
+        return f"AtomUnion({_format_atom(tuple(self._entries.values()))})"
+
+
+def _strict_with_eq(eq: Equivalence, *, keep: Literal['first', 'last'] = 'first') -> Combine[Any]:
+    _validate_eq(eq)
+    _validate_keep(keep)
+
+    def resolve(first: Any, last: Any) -> Any:
+        if eq.equal(first, last):
+            return first if keep == 'first' else last
+        raise ValueError(f"Strict conflict detected at atom. Old: {_format_atom(first)}, New: {_format_atom(last)}")
+
+    return resolve
+
+
+def _union_with_eq(
+    eq: Equivalence,
+    *,
+    keep: Literal['first', 'last'] = 'first',
+) -> Callable[[Any, Any], AtomUnion]:
+    _validate_eq(eq)
+    _validate_keep(keep)
+
+    def resolve(first: Any, last: Any) -> AtomUnion:
+        if isinstance(first, AtomUnion) and first._eq == eq:
+            merged = dict(first._entries)
+        elif isinstance(first, AtomUnion):
+            merged = {eq.canonicalize(v): v for v in first}
+        else:
+            merged = {eq.canonicalize(first): first}
+
+        if isinstance(last, AtomUnion) and last._eq == eq:
+            last_items: Iterable[tuple[tuple[Any, ...], Any]] = last._entries.items()
+        elif isinstance(last, AtomUnion):
+            last_items = ((eq.canonicalize(v), v) for v in last)
+        else:
+            last_items = ((eq.canonicalize(last), last),)
+
+        for key, item in last_items:
+            if key not in merged or keep == 'last':
+                merged[key] = item
+        return AtomUnion._from_entries(merged, eq)
+
+    return resolve
+
+
+class DecisionMetricOperator(Protocol):
+
+    def __call__(self, t1: Any, t2: Any, resolved: Any) -> Any:
+        ...
+
+
+def _make_eq_metric_op(metric_name: str, eq: Equivalence) -> DecisionMetricOperator:
+    if metric_name == 'AUDIT':
+        def op(t1: Any, t2: Any, resolved: Any) -> str:
+            if t1 is MISSING or t2 is MISSING or eq.equal(t1, t2):
+                return 'clean'
+            return f"conflict: `{_format_atom(t1)}` vs `{_format_atom(t2)}` -> `{_format_atom(resolved)}`"
+        return op
+    if metric_name == 'CHANGELOG':
+        def op(t1: Any, t2: Any, resolved: Any) -> str:
+            if t1 is MISSING:
+                return 'added'
+            if t2 is MISSING or eq.equal(resolved, t1):
+                return 'unchanged'
+            return 'updated'
+        return op
+    if metric_name == 'CHANGE_COUNT':
+        def op(t1: Any, t2: Any, resolved: Any) -> int:
+            if t1 is MISSING:
+                return 1
+            if t2 is MISSING:
+                return 0
+            return 0 if eq.equal(resolved, t1) else 1
+        return op
+    if metric_name == 'CONFLICT_COUNT':
+        def op(t1: Any, t2: Any, _resolved: Any) -> int:
+            if t1 is MISSING or t2 is MISSING:
+                return 0
+            return 0 if eq.equal(t1, t2) else 1
+        return op
+    if metric_name == 'PROVENANCE':
+        def op(t1: Any, t2: Any, resolved: Any) -> int | None:
+            if t1 is MISSING:
+                return 1
+            if t2 is MISSING:
+                return 0
+            if resolved is t1:
+                return 0
+            if resolved is t2:
+                return 1
+            if eq.equal(resolved, t1):
+                return 0
+            if eq.equal(resolved, t2):
+                return 1
+            return None
+        return op
+    raise ValueError(f"Unsupported DecisionMetric: {metric_name}")
+
+
+@dataclass(frozen=True, slots=True)
+class BoundDecisionMetric:
+    """DecisionMetric bound to an Equivalence relation, preserving name and `.of()` parity."""
+
+    name: str
+    operator: DecisionMetricOperator
+
+    @property
+    def __name__(self) -> str:
+        """Expose metric name for `operators.combine()` keying."""
+        return self.name
+
+    def __call__(self, t1: Any, t2: Any, resolved: Any) -> Any:
+        """Evaluate the bound decision metric at a resolution boundary."""
+        return self.operator(t1, t2, resolved)
+
+    def of(self, combined_tree: Tree[T], side: int) -> Tree[Any]:
+        """Apply this bound metric unilaterally over a tree from `side` (0 or 1)."""
+        return DecisionMetric.calculate(combined_tree, side, self.operator)
+
+
 class Resolver(Enum):
     """
     Defines a strategy for resolving a conflict between two scalar values during a merge.
@@ -160,6 +350,37 @@ class Resolver(Enum):
     VOID = member(_void_resolver)
     """Always return MISSING on a conflict, which will cause the key to be removed from the result."""
 
+    @classmethod
+    def strict(cls, eq: Equivalence, *, keep: Literal['first', 'last'] = 'first') -> Combine[Any]:
+        """Return a resolver accepting conflicts equivalent under `eq`, else raising `ValueError`.
+
+        Args:
+            eq: Equivalence specification used to compare conflicting atoms.
+            keep: Which representative to return when equivalent (`'first'` or `'last'`).
+
+        Returns:
+            A binary conflict resolver callable.
+        """
+        return _strict_with_eq(eq, keep=keep)
+
+    @classmethod
+    def union(
+        cls,
+        eq: Equivalence,
+        *,
+        keep: Literal['first', 'last'] = 'first',
+    ) -> Callable[[Any, Any], AtomUnion]:
+        """Return a resolver collecting distinct whole conflicting atoms into an `AtomUnion`.
+
+        Args:
+            eq: Equivalence specification defining equivalence classes.
+            keep: Representative selection policy when two atoms belong to the same class.
+
+        Returns:
+            A binary conflict resolver returning an `AtomUnion`.
+        """
+        return _union_with_eq(eq, keep=keep)
+
 
 class LogicalResolver(Enum):
     AND = member(operator.and_)
@@ -200,12 +421,6 @@ ResolverType = Resolver | LogicalResolver | NumericResolver
 # endregion Resolvers
 
 # region Decision Metrics
-
-class DecisionMetricOperator(Protocol):
-
-    def __call__(self, t1: Any, t2: Any, resolved: Any) -> Any:
-        ...
-
 
 def _audit_metric(t1: Any, t2: Any, resolved: Any) -> str:
     if t1 is MISSING or t2 is MISSING:
@@ -302,8 +517,25 @@ class DecisionMetric(Enum):
         return cls._calculate(combined_tree, side=side, decision_operator=decision_op)
 
     def of(self, combined_tree: Tree[T], side: int) -> Tree[Any]:
+        """Apply this metric unilaterally over a tree from `side` (0 or 1)."""
         decision_op: DecisionMetricOperator = cast(DecisionMetricOperator, self.value)
         return self.calculate(combined_tree, side, decision_op)
+
+    def with_equivalence(self, eq: Equivalence, *, name: str | None = None) -> BoundDecisionMetric:
+        """Bind this metric to an `Equivalence` specification.
+
+        Args:
+            eq: Equivalence specification used at conflict and change boundaries.
+            name: Optional metric key name (defaults to this enum member's name).
+
+        Returns:
+            A frozen `BoundDecisionMetric` callable preserving `.name` and `.of()`.
+        """
+        _validate_eq(eq)
+        resolved_name = self.name if name is None else name
+        if not isinstance(resolved_name, str) or not resolved_name:
+            raise ValueError('name must be a non-empty str.')
+        return BoundDecisionMetric(resolved_name, _make_eq_metric_op(self.name, eq))
 
     @classmethod
     def nullify(cls, combined_tree: Tree[T]) -> Tree[Any]:

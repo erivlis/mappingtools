@@ -172,6 +172,26 @@ produces or stops at a container (`dict` or `list`), each metric is emitted once
 | `{'a': {'__conflict__': (1, 99)}}` (`Resolver.MARK`) | `{'a': 1}` |
 | `{'b': 2}` (`'a'` dropped by `Resolver.VOID`) | `{'b': 0}` (`'a'` omitted; list slots retain `MISSING`) |
 
+For equivalence-aware conflict resolution (`Resolver.strict(eq)`, `Resolver.union(eq)`) and matching metrics
+(`DecisionMetric.<MEMBER>.with_equivalence(eq)`), see [Equivalence & Fingerprinting](equivalence.md).
+
+```python linenums="1"
+from mappingtools.equivalence import Equivalence, SequenceMode
+from mappingtools.operators import combine
+from mappingtools.resolvers import DecisionMetric, Resolver
+from mappingtools.traversal import StopRule
+
+tag_eq = Equivalence(sequence_mode=SequenceMode.SET, case_sensitive=False)
+merged, metrics = combine(
+    {'tags': ['admin', 'ops']},
+    {'tags': ['OPS', 'admin']},
+    stop_when=StopRule.at_key('tags'),
+    op=Resolver.strict(tag_eq, keep='last'),
+    decision_metrics=[DecisionMetric.CONFLICT_COUNT.with_equivalence(tag_eq)],
+)
+# metrics['CONFLICT_COUNT'] == {'tags': 0}
+```
+
 Built-in metric strategies include:
 
 * `DecisionMetric.AUDIT`: Produces conflict log descriptions (e.g., `"conflict: 10 vs 20 -> 20"` or `"clean"`).
