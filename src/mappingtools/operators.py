@@ -1,14 +1,13 @@
 import itertools
 from collections import defaultdict
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
-from copy import deepcopy
 from enum import Enum, member
 from itertools import chain
 from typing import Any, overload
 
 from mappingtools.aggregations import Aggregation
 from mappingtools.resolvers import DecisionMetric, LogicalResolver, NumericResolver, Resolver, ResolverType
-from mappingtools.traversal import _is_traversal_iterable
+from mappingtools.traversal import PathContext, StopPredicate, StopRule, _is_traversal_iterable
 from mappingtools.typing import MISSING, Combine, K, Missing, T, Tree
 
 __all__ = [
@@ -27,19 +26,76 @@ __all__ = [
 
 # region combine
 
-def _combine(  # NOSOANR
-        t1: Any,
-        t2: Any,
-        op: Any,
-        metric_ops: dict[str, Any] | None = None,
-        collect: bool = False,
+_ROOT_CTX = PathContext()
+
+
+def _is_matching_containers(t1: Any, t2: Any) -> bool:
+    return (isinstance(t1, dict) and isinstance(t2, dict)) or (isinstance(t1, list) and isinstance(t2, list))
+
+
+def _combine_dicts(
+    t1: dict[Any, Any],
+    t2: dict[Any, Any],
+    op: Any,
+    metric_ops: dict[str, Any],
+    collect: bool,
+    stop_when: StopPredicate | None,
+    track_context: bool,
+    ctx: PathContext,
+) -> Any:
+    combined: dict[Any, Any] = {}
+    metrics = {name: {} for name in metric_ops} if collect else None
+    for k in dict.fromkeys(chain(t1, t2)):
+        v1 = t1.get(k, MISSING)
+        v2 = t2.get(k, MISSING)
+        child_ctx = ctx.child(k) if (track_context and _is_matching_containers(v1, v2)) else ctx
+        res = _combine(v1, v2, op, metric_ops, collect, stop_when, track_context, child_ctx)
+        val = res[0] if collect else res
+        if val is not MISSING:
+            combined[k] = val
+            if metrics is not None:
+                m_dict = res[1]
+                for metric_name in metric_ops:
+                    metrics[metric_name][k] = m_dict[metric_name]
+    return (combined, metrics) if collect else combined
+
+
+def _combine_lists(
+    t1: list[Any],
+    t2: list[Any],
+    op: Any,
+    metric_ops: dict[str, Any],
+    collect: bool,
+    stop_when: StopPredicate | None,
+    track_context: bool,
+    ctx: PathContext,
+) -> Any:
+    combined: list[Any] = []
+    metrics = {name: [] for name in metric_ops} if collect else None
+    for idx, (i1, i2) in enumerate(itertools.zip_longest(t1, t2, fillvalue=MISSING)):
+        child_ctx = ctx.child(idx) if (track_context and _is_matching_containers(i1, i2)) else ctx
+        res = _combine(i1, i2, op, metric_ops, collect, stop_when, track_context, child_ctx)
+        val = res[0] if collect else res
+        combined.append(val)
+        if metrics is not None:
+            m_dict = res[1]
+            for metric_name in metric_ops:
+                metrics[metric_name].append(m_dict[metric_name])
+    return (combined, metrics) if collect else combined
+
+
+def _combine(
+    t1: Any,
+    t2: Any,
+    op: Any,
+    metric_ops: dict[str, Any],
+    collect: bool = False,
+    stop_when: StopPredicate | None = None,
+    track_context: bool = False,
+    ctx: PathContext = _ROOT_CTX,
 ) -> Any:
     def metric_results(t: Any, side: int) -> dict[str, Any]:
         return {k: DecisionMetric.calculate(t, side, v) for k, v in metric_ops.items()}
-
-    def nullified_result(t: Any) -> dict[str, Any]:
-        none_tree = DecisionMetric.nullify(t)
-        return {k: deepcopy(none_tree) for k in metric_ops}
 
     # 1) If both sides are MISSING, return MISSING consistently.
     if t1 is MISSING and t2 is MISSING:
@@ -49,60 +105,21 @@ def _combine(  # NOSOANR
     if t2 is MISSING:
         return (t1, metric_results(t1, 0)) if collect else t1
 
-    # 2) If both are dicts, recursively combine.
+    # 2) If both are matching dicts, descend unless stop_when halts recursion.
     if isinstance(t1, dict) and isinstance(t2, dict):
-        combined = {}
-        metrics = {name: {} for name in metric_ops} if collect else None
-        all_keys = dict.fromkeys(chain(t1, t2))
-        for k in all_keys:
-            res = _combine(t1.get(k, MISSING), t2.get(k, MISSING), op, metric_ops, collect)
-            val = res[0] if collect else res
-            if val is not MISSING:
-                combined[k] = val
-                if collect:
-                    m_dict = res[1]
-                    for metric_name in metric_ops:
-                        metrics[metric_name][k] = m_dict[metric_name]
-        return (combined, metrics) if collect else combined
+        if stop_when is None or not stop_when(t1, t2, ctx):
+            return _combine_dicts(t1, t2, op, metric_ops, collect, stop_when, track_context, ctx)
+    # 3) If both are matching lists, descend positionally unless stop_when halts recursion.
+    elif isinstance(t1, list) and isinstance(t2, list) and (stop_when is None or not stop_when(t1, t2, ctx)):
+        return _combine_lists(t1, t2, op, metric_ops, collect, stop_when, track_context, ctx)
 
-    # 3) If both are lists, recursively combine by position.
-    if isinstance(t1, list) and isinstance(t2, list):
-        combined = []
-        metrics = {name: [] for name in metric_ops} if collect else None
-        zipped = itertools.zip_longest(t1, t2, fillvalue=MISSING)
-        for i1, i2 in zipped:
-            res = _combine(i1, i2, op, metric_ops, collect)
-            val = res[0] if collect else res
-            combined.append(val)
-            if collect:
-                m_dict = res[1]
-                for metric_name in metric_ops:
-                    metrics[metric_name].append(m_dict[metric_name])
-        return (combined, metrics) if collect else combined
-
-    # 4) Otherwise, there is a conflict. Resolve it.
+    # 4) Otherwise, resolve at the conflict or stopped-atom boundary.
     resolved = op(t1, t2)
     if resolved is MISSING:
         return (MISSING, dict.fromkeys(metric_ops, MISSING)) if collect else MISSING
 
-    # Check resolved container shape to prevent shape divergence
-    if isinstance(resolved, (dict, list)):
-        if collect:
-            if resolved is t1:
-                return resolved, metric_results(resolved, 0)
-            if resolved is t2:
-                return resolved, metric_results(resolved, 1)
-            if type(resolved) is type(t1) and resolved == t1:
-                return resolved, metric_results(resolved, 0)
-            if type(resolved) is type(t2) and resolved == t2:
-                return resolved, metric_results(resolved, 1)
-            return resolved, nullified_result(resolved)
-        return resolved
-
     if collect:
-        res_metrics = {}
-        for metric_name, metric_op in metric_ops.items():
-            res_metrics[metric_name] = metric_op(t1, t2, resolved)
+        res_metrics = {metric_name: metric_op(t1, t2, resolved) for metric_name, metric_op in metric_ops.items()}
         return resolved, res_metrics
 
     return resolved
@@ -110,45 +127,57 @@ def _combine(  # NOSOANR
 
 @overload
 def combine(
-        tree1: Tree[T] | Missing = MISSING,
-        tree2: Tree[T] | Missing = MISSING,
-        op: Combine | ResolverType = Resolver.LAST,
-        decision_metrics: None = None,
+    tree1: Tree[T] | Missing = MISSING,
+    tree2: Tree[T] | Missing = MISSING,
+    op: Combine | ResolverType = Resolver.LAST,
+    decision_metrics: None = None,
+    *,
+    stop_when: StopPredicate | None = None,
 ) -> Tree[T] | Any:
     ...
 
 
 @overload
 def combine(
-        tree1: Tree[T] | Missing = MISSING,
-        tree2: Tree[T] | Missing = MISSING,
-        op: Combine | ResolverType = Resolver.LAST,
-        decision_metrics: Iterable[DecisionMetric | Callable[[Any, Any, Any], Any]] = ...,
+    tree1: Tree[T] | Missing = MISSING,
+    tree2: Tree[T] | Missing = MISSING,
+    op: Combine | ResolverType = Resolver.LAST,
+    decision_metrics: Iterable[DecisionMetric | Callable[[Any, Any, Any], Any]] = ...,
+    *,
+    stop_when: StopPredicate | None = None,
 ) -> tuple[Tree[T] | Any, dict[str, Tree[Any] | Any]]:
     ...
 
 
 def combine(
-        tree1: Tree[T] | Missing = MISSING,
-        tree2: Tree[T] | Missing = MISSING,
-        op: Combine | ResolverType = Resolver.LAST,
-        decision_metrics: Iterable[DecisionMetric | Callable[[Any, Any, Any], Any]] | None = None,
+    tree1: Tree[T] | Missing = MISSING,
+    tree2: Tree[T] | Missing = MISSING,
+    op: Combine | ResolverType = Resolver.LAST,
+    decision_metrics: Iterable[DecisionMetric | Callable[[Any, Any, Any], Any]] | None = None,
+    *,
+    stop_when: StopPredicate | None = None,
 ) -> Any:
-    """
-    Combines two trees using a binary operator `op` that resolves conflicts at the leaf nodes.
-    Optionally extracts decision metrics of the combination process in a single recursive pass.
+    """Combines two trees using a binary operator `op` at conflict or stopped-atom boundaries.
+
+    Optionally halts recursive descent at chosen matching `dict`/`list` pairs via `stop_when`,
+    and optionally extracts decision-tree metrics in the same recursive pass.
 
     Args:
         tree1: The first tree structure.
         tree2: The second tree structure.
         op: A resolver strategy or custom callable to handle conflicts. Defaults to Resolver.LAST.
         decision_metrics: An optional iterable of DecisionMetric enums or custom callable metrics.
+        stop_when: Optional strictly binary predicate `(t1, t2, ctx) -> bool` returning True
+            to halt recursive descent on matching container pairs and resolve them as atoms.
 
     Returns:
         The combined tree structure if decision_metrics is None, otherwise a 2-tuple containing:
         1. The combined tree structure.
-        2. A dictionary mapping each metric's name to its corresponding metric tree.
+        2. A dictionary mapping each metric's name to its corresponding decision-metric tree.
     """
+    if stop_when is not None and not callable(stop_when):
+        raise TypeError(f"'stop_when' must be callable or None, got {type(stop_when).__name__}")
+
     if isinstance(op, (Resolver, LogicalResolver, NumericResolver)):
         op = op.value
 
@@ -167,7 +196,9 @@ def combine(
         }
 
     collect = decision_metrics is not None
-    return _combine(tree1, tree2, op, metric_ops, collect=collect)
+    effective_stop = None if stop_when is StopRule.DEEP else stop_when
+    track_context = False if effective_stop is None else getattr(effective_stop, 'needs_context', True)
+    return _combine(tree1, tree2, op, metric_ops, collect, effective_stop, track_context, _ROOT_CTX)
 
 # endregion combine
 

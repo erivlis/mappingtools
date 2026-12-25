@@ -115,7 +115,7 @@ def test_combine_mismatched_structures():
 
     combined, metrics = combine(t1, t2, Resolver.FIRST, [DecisionMetric.PROVENANCE])
     assert combined == {"a": {"b": 10}}
-    assert metrics["PROVENANCE"] == {"a": {"b": 0}}
+    assert metrics["PROVENANCE"] == {"a": 0}
 
     # conflict dict vs scalar resolved to scalar (LAST)
     combined, metrics = combine(t1, t2, Resolver.LAST, [DecisionMetric.PROVENANCE])
@@ -145,7 +145,7 @@ def test_combine_resolved_container_t2():
     t2 = {"a": {"b": 20}}
     combined, metrics = combine(t1, t2, Resolver.LAST, [DecisionMetric.PROVENANCE])
     assert combined == {"a": {"b": 20}}
-    assert metrics["PROVENANCE"] == {"a": {"b": 1}}
+    assert metrics["PROVENANCE"] == {"a": 1}
 
 
 def test_combine_resolved_container_new():
@@ -158,7 +158,7 @@ def test_combine_resolved_container_new():
 
     combined, metrics = combine(t1, t2, custom_resolver, [DecisionMetric.PROVENANCE])
     assert combined == {"a": {"value": 30}}
-    assert metrics["PROVENANCE"] == {"a": {"value": None}}
+    assert metrics["PROVENANCE"] == {"a": None}
 
 
 def test_changelog_metric_unchanged_on_conflict():
@@ -369,8 +369,8 @@ def test_combine_metrics_container_identity_before_equality():
 
     # Assert
     assert combined == {'a': {'b': 1}}
-    assert metrics['PROVENANCE'] == {'a': {'b': 1}}
+    assert metrics['PROVENANCE'] == {'a': 1}
     assert spy.eq_calls == 0
     assert fresh_combined == {'a': {'b': 1}}
-    assert fresh_metrics['PROVENANCE'] == {'a': {'b': 1}}
+    assert fresh_metrics['PROVENANCE'] == {'a': 1}
 

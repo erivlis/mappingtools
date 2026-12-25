@@ -30,6 +30,10 @@ This page contains the complete API reference for the `mappingtools` library.
 
 ::: mappingtools.transformers
 
+## :lucide-git-branch: Traversal
+
+::: mappingtools.traversal
+
 ## :lucide-square-star: Typing
 
 ::: mappingtools.typing

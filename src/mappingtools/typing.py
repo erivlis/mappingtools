@@ -58,3 +58,7 @@ class Combine(Protocol[T]):
     def __call__(self, first: T, last: T) -> T:
         """Combine two values of type T and return the result."""
         ...
+
+
+CombineContainer: TypeAlias = dict[Any, Any] | list[Any]
+"""Concrete container types traversed recursively by operators.combine()."""

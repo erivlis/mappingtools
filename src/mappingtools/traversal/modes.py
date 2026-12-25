@@ -1,3 +1,5 @@
+"""Traversal mode classification and type-override registry."""
+
 import dataclasses
 import threading
 from collections.abc import Callable, Iterable, Mapping
@@ -65,11 +67,11 @@ class TraversalMode(Enum):
 
     @classmethod
     def of(
-            cls,
-            obj: Any,
-            registry: 'TraversalModeRegistry | None' = None,
-            *,
-            include_class_detection: bool = True
+        cls,
+        obj: Any,
+        registry: 'TraversalModeRegistry | None' = None,
+        *,
+        include_class_detection: bool = True,
     ) -> 'TraversalMode':
         """Classify an object traversal mode using overrides and protocol detection."""
 
@@ -94,20 +96,21 @@ class TraversalModeRegistry:
     """Registry for overriding traversal mode classification by type."""
 
     def __init__(self) -> None:
+        """Initialize an empty thread-safe traversal mode registry."""
         self._modes: dict[type, TraversalMode] = {}
         self._cache: dict[type, TraversalMode | None] = {}
         self._lock = threading.RLock()
 
     def register(
-            self,
-            obj_type: type | None = None,
-            mode: TraversalMode | None = None
+        self,
+        obj_type: type | None = None,
+        mode: TraversalMode | None = None,
     ):
         """Register a type traversal mode.
 
         Args:
-            obj_type: type | None - The type to register.
-            mode: TraversalMode | None - The traversal mode to associate with the type. Defaults to None
+            obj_type: The type to register.
+            mode: The traversal mode to associate with the type. Defaults to None.
         """
 
         if mode is None:

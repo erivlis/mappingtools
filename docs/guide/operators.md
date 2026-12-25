@@ -60,13 +60,104 @@ If you just need the standard "last-wins" behavior, you can use the simpler `mer
     # output: {'a': 2, 'b': {'c': 20}, 'd': 5}
     ```
 
+### Controlled Descent (`stop_when`)
+
+By default, `combine()` descends recursively into every matching `dict`/`dict` and `list`/`list` pair. Pass the
+keyword-only `stop_when` predicate (receiving `(t1, t2, ctx)`) to halt recursion at chosen container pairs and resolve
+them as indivisible atoms.
+
+Start with the simplest tier that matches your domain:
+
+1. **Presets:** `StopRule.DEEP` (default, same as `None`), `StopRule.MAPPINGS_ONLY` (descends `dict`s, treats `list`s as
+   atomic — container-descent semantics only, not RFC 7396 `null` deletion), and `StopRule.SHALLOW` (merges root keys
+   only; all child collections are atomic).
+2. **Path & Depth:** `StopRule.at(*segments)` (exact lineage, supports `ANY` and `/` chaining),
+   `StopRule.under(*segments)` (inclusive prefix; combine with `&`), `StopRule.at_key(*keys)`, and
+   `StopRule.from_depth(d)`.
+3. **Shape & Relational:** `StopRule.has_keys(*keys)` (value objects), `StopRule.EMPTY` (bilateral empty resets), and
+   `StopRule.diff_key(key)` (discriminated unions).
+4. **Custom Callables:** Any `(t1, t2, ctx: PathContext) -> bool` callable, optionally wrapped in `StopRule(fn)` and
+   composed with `|`, `&`, and `~`.
+
+```text
+{'user': {'profile': {'name': 'Alice'}}}
+ ^        ^           ^
+ depth 0  depth 1     depth 2
+ (root)   'user'      'profile'
+
+from_depth(0) -> stops at root (merges nothing)
+from_depth(1) -> merges root keys; stops at 'user' (= StopRule.SHALLOW)
+from_depth(2) -> merges root and 'user'; stops at 'profile'
+```
+
+!!! Example "Halting descent for value objects and discriminated unions"
+
+    ```python linenums="1"
+    from mappingtools.operators import combine
+    from mappingtools.resolvers import DecisionMetric, Resolver
+    from mappingtools.traversal import ANY, StopRule
+
+    t1 = {
+        'price': {'amount': 100, 'currency': 'USD'},
+        'shape': {'type': 'circle', 'r': 5},
+        'users': [{'address': {'city': 'TLV', 'zip': '1'}}],
+    }
+    t2 = {
+        'price': {'amount': 90, 'currency': 'EUR'},
+        'shape': {'type': 'rect', 'w': 3, 'h': 4},
+        'users': [{'address': {'city': 'NYC'}}],
+    }
+
+    rule = (
+        StopRule.has_keys('amount', 'currency')
+        | StopRule.diff_key('type')
+        | (StopRule.at('users') / ANY / 'address')
+    )
+    combined, metrics = combine(
+        t1,
+        t2,
+        op=Resolver.LAST,
+        decision_metrics=[DecisionMetric.CONFLICT_COUNT, DecisionMetric.PROVENANCE],
+        stop_when=rule,
+    )
+    # combined['price'] == {'amount': 90, 'currency': 'EUR'}
+    # metrics['CONFLICT_COUNT']['price'] == 1
+    # metrics['PROVENANCE']['price'] == 1
+    ```
+
 ### Decision Metrics
 
 You can optionally extract side-channel metadata companion trees about **how** the combination occurred (e.g., tracking
 provenance, conflict audits, or mutation changelogs) in a single high-performance recursive traversal pass.
 
-To do this, pass a list of strategies (`DecisionMetric`) or custom callbacks to the `decision_metrics` parameter. When
-passed, `combine` will return a 2-tuple: `(combined_tree, metrics_dict)`.
+Decision metrics mirror the **decision tree**, not necessarily the output data tree: whenever conflict resolution
+produces or stops at a container (`dict` or `list`), each metric is emitted once at that decision boundary.
+
+| Output Tree | Decision Metric Tree (`CONFLICT_COUNT`) |
+| :--- | :--- |
+| `{'price': {'amount': 90, 'currency': 'EUR'}}` | `{'price': 1}` |
+| `{'a': {'__conflict__': (1, 99)}}` (`Resolver.MARK`) | `{'a': 1}` |
+| `{'b': 2}` (`'a'` dropped by `Resolver.VOID`) | `{'b': 0}` (`'a'` omitted; list slots retain `MISSING`) |
+
+!!! warning "Common Pitfalls with `stop_when`"
+
+    - **Operator precedence (`~` > `/` > `&` > `|`):** Always parenthesize `~(StopRule.at('a') / 'b')`; omitting
+      parentheses parses as `(~StopRule.at('a')) / 'b'` and raises `TypeError`.
+    - **Standalone `~rule` stops at root:** `stop_when` is evaluated at `depth == 0`, so `~StopRule.at_key('config')`
+      returns `True` at the root and halts the entire merge.
+    - **Associativity scope:** Only pure path/depth rules and exact container-type rules (`StopRule.of_type(list)`) are
+      associative. Content-dependent rules (`EMPTY`, `has_keys`, `diff_key`) and subtype rules (`of_type(SubDict)`)
+      follow left-fold patch semantics.
+    - **Empty resets at the root:** `StopRule.EMPTY` stops when either root is `{}` or `[]`. Pair with
+      `StopRule.from_depth(1) & StopRule.EMPTY` to preserve root `{}` as an identity element.
+    - **Partial-patch trade-off:** `has_keys('amount', 'currency')` stops when *either* dict matches, so a partial
+      patch drops unmentioned fields under `Resolver.LAST`.
+    - **Live container aliasing:** `combine()` returns live references to winning input containers and unilateral
+      branches. Copy inside `op` if you need mutation isolation.
+    - **Strictly binary domain:** `stop_when` is never called on `MISSING`, scalars, or mismatched container types.
+
+To do this, pass any non-`str`/`bytes` iterable of strategies (`DecisionMetric`) or custom callbacks to the
+`decision_metrics` parameter. When passed, `combine` will return a 2-tuple: `(combined_tree, metrics_dict)`.
 
 Built-in metric strategies include:
 
