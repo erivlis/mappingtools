@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, ClassVar, Final, Protocol, TypeVar, cast
 
-from mappingtools.traversal.context import PathContext
+from mappingtools.traversal.context import PathContext, _patch_frozen_slots
 from mappingtools.traversal.modes import _require_class_type
 from mappingtools.typing import MISSING, CombineContainer
 
@@ -72,6 +72,20 @@ def _wrap_predicate(predicate: Any, needs_context: bool | None = None) -> 'StopR
 
 
 class _StopRuleMeta(type):
+    def __new__(
+        mcls,
+        name: str,
+        bases: tuple[type, ...],
+        namespace: dict[str, Any],
+        /,
+        **kwargs: Any,
+    ) -> Any:
+        cls = super().__new__(mcls, name, bases, namespace, **kwargs)
+        params = namespace.get('__dataclass_params__')
+        if params is not None and params.frozen and '__slots__' in namespace:
+            _patch_frozen_slots(cls)
+        return cls
+
     def __call__(cls: type[_RuleT], *args: Any, **kwargs: Any) -> _RuleT:
         if cls is StopRule:
             return cast(_RuleT, _wrap_predicate(*args, **kwargs))

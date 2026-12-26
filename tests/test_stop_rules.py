@@ -76,10 +76,16 @@ def test_immutability_of_path_context_and_presets():
     # Act / Assert
     with pytest.raises(FrozenInstanceError):
         ctx.lineage = ('b',)  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        ctx.extra = 1  # type: ignore[attr-defined]
+    with pytest.raises(FrozenInstanceError):
+        del ctx.lineage  # type: ignore[misc]
 
     for preset in (StopRule.DEEP, StopRule.MAPPINGS_ONLY, StopRule.SHALLOW, StopRule.EMPTY):
         with pytest.raises(FrozenInstanceError):
             preset.extra = 1  # type: ignore[attr-defined]
+        with pytest.raises(FrozenInstanceError):
+            del preset.extra  # type: ignore[attr-defined]
 
 
 def _top_level_pred(_t1, _t2, _ctx, /):
