@@ -1,4 +1,4 @@
-from mappingtools import collectors, operators, optics, structures, transformers
+from mappingtools import collectors, operators, optics, structures, transformers, traversal
 
 __all__ = (
     'collectors',
@@ -6,4 +6,5 @@ __all__ = (
     'optics',
     'structures',
     'transformers',
+    'traversal',
 )

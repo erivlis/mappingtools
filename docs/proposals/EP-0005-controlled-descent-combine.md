@@ -2,7 +2,7 @@
 title: "EP-0005: Controlled Descent & Decision-Tree Metrics for combine()"
 description: "Add composable stop_when boundary predicates, parentless PathContext, and decision-tree boundary metrics to operators.combine()."
 icon: lucide/git-branch
-status: accepted
+status: implemented
 ---
 
 # EP-0005: Controlled Descent & Decision-Tree Metrics for `combine()`
@@ -14,7 +14,7 @@ status: accepted
 | **Author** | Eran Rivlis & Antigravity |
 | **Sponsor** | Eran Rivlis |
 | **Delegate** | The MappingTools Council |
-| **Status** | Accepted |
+| **Status** | Implemented |
 | **Type** | Standards Track |
 | **Created** | 2026-12-23 |
 | **Updated** | 2026-12-25 |
@@ -797,6 +797,12 @@ All initial open questions were resolved by the 8-member MappingTools Council re
 ## Change Log
 
 * **2026-12-25:**
+    * Implemented on branch `feat/controlled-descent-combine`: promoted `traversal.py` to `traversal/` (`modes.py`,
+      `context.py`, `rules.py`), added `CombineContainer` to `mappingtools.typing`, wired `stop_when` and decision-tree
+      boundary metrics into `operators.combine()`, updated `_provenance_metric` to identity-first and
+      `_change_count_metric` for unilateral `t2 is MISSING`, updated boundary-metric tests, and added the adversarial
+      test matrix.
+    * Promoted `Accepted` → `Implemented`.
     * Incorporated full 8-member MappingTools Council review and Architect decisions:
       * Promoted `traversal.py` design to a backwards-compatible `traversal/` package (`modes.py`, `context.py`,
         `rules.py`) and consolidated rule builders/constants onto `StopRule.*`; renamed `Container` $\rightarrow$

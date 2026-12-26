@@ -18,6 +18,7 @@ from mappingtools.operators import (
     reshape,
 )
 from mappingtools.resolvers import DecisionMetric, NumericResolver, Resolver
+from mappingtools.traversal import StopRule
 
 
 @pytest.mark.parametrize('key_format', list(KeyFormat), ids=lambda kf: kf.name)
@@ -71,6 +72,23 @@ def test_combine_with_decision_metrics(benchmark, tree_pair):
     )
     assert result
     assert metrics
+
+
+@pytest.mark.parametrize(
+    ('label', 'stop_when'),
+    [
+        ('none', None),
+        ('deep', StopRule.DEEP),
+        ('mappings_only', StopRule.MAPPINGS_ONLY),
+        ('shallow', StopRule.SHALLOW),
+        ('at_key_tags', StopRule.at_key('tags')),
+    ],
+    ids=lambda item: item if isinstance(item, str) else '',
+)
+def test_combine_stop_when(benchmark, tree_pair, label, stop_when):
+    tree1, tree2 = tree_pair
+    result = benchmark(combine, tree1, tree2, Resolver.LAST, stop_when=stop_when)
+    assert result
 
 
 def test_distinct(benchmark, mappings):
