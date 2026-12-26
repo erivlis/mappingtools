@@ -92,6 +92,12 @@ passes through all of them.
       designed as *Monoids*, they can be chained indefinitely. You can take a list of 1,000 partial JSON
       payloads and `reduce` them into a single, structurally sound object.
 
+      When using `combine(..., stop_when=...)`, strict associativity holds **only** for pure path/depth rules
+      (`StopRule.at`, `StopRule.under`, `StopRule.at_key`, `StopRule.from_depth`, `StopRule.SHALLOW`) and exact
+      container-type rules (`StopRule.of_type(dict)` / `StopRule.of_type(list)` / `StopRule.MAPPINGS_ONLY`) paired with
+      an associative resolver. Content-dependent rules (`StopRule.EMPTY`, `StopRule.has_keys`, `StopRule.diff_key`) and
+      subtype rules (`StopRule.of_type(SubDict)`) are intentionally non-associative and obey left-fold patch semantics.
+
     - **Collectors (`MappingCollector`, `CategoryCollector`):**
 
       If your stream of objects is flat (like a database cursor) and you need to *build* the tree
