@@ -2,7 +2,7 @@
 title: "EP-0006: Structural Equivalence, Canonicalization & Fingerprinting"
 description: "Introduce a lean, declarative Equivalence primitive providing short-circuiting equality, exact canonical keys, versioned streaming TLV fingerprints, and equivalence-aware Resolver and DecisionMetric integrations."
 icon: lucide/fingerprint
-status: accepted
+status: implemented
 ---
 
 # EP-0006: Structural Equivalence, Canonicalization & Fingerprinting
@@ -14,7 +14,7 @@ status: accepted
 | **Author** | Eran Rivlis & Antigravity |
 | **Sponsor** | Eran Rivlis |
 | **Delegate** | The MappingTools Council |
-| **Status** | Accepted |
+| **Status** | Implemented |
 | **Type** | Standards Track |
 | **Created** | 2026-12-23 |
 | **Updated** | 2026-12-25 |
@@ -1492,6 +1492,11 @@ All initial open questions were resolved unanimously (8–0) by the MappingTools
 ## Change Log
 
 * **2026-12-25:**
+    * Implemented on branch `feat/structural-equivalence`: added `mappingtools.equivalence` (`FORMAT_VERSION=1`,
+      `SequenceMode`, `Hasher`, `HasherFactory`, `Equivalence`), extended `mappingtools.resolvers` with `AtomUnion`,
+      `BoundDecisionMetric`, `Resolver.strict()`, `Resolver.union()`, and `DecisionMetric.with_equivalence()`, added
+      the adversarial test matrix with independently derived golden v1 digest vectors, and updated documentation.
+    * Promoted `Accepted` → `Implemented`.
     * Incorporated full 8-member MappingTools Council review and settled Architect decisions:
       * Trimmed `Equivalence` to lean v1 (10 fields, `kw_only=True`, 1 enum `SequenceMode`), hardwiring `bool` distinct
         from `int`/`float`, `-0.0 -> +0.0`, `NaN == NaN`, and `RAISE` on key collisions; defaulted
