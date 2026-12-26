@@ -6,6 +6,7 @@ from enum import Enum
 from typing import Any, Literal, Protocol, cast
 
 from mappingtools.equivalence import Equivalence, _AtomUnionBase, _format_atom, _validate_eq, _validate_keep
+from mappingtools.traversal.context import _patch_frozen_slots
 from mappingtools.typing import MISSING, Combine, T, Tree
 
 __all__ = [
@@ -302,6 +303,9 @@ class BoundDecisionMetric:
     def of(self, combined_tree: Tree[T], side: int) -> Tree[Any]:
         """Apply this bound metric unilaterally over a tree from `side` (0 or 1)."""
         return DecisionMetric.calculate(combined_tree, side, self.operator)
+
+
+_patch_frozen_slots(BoundDecisionMetric)
 
 
 class Resolver(Enum):
