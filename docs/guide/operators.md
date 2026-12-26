@@ -9,11 +9,11 @@ icon: lucide/square-function
 
 ## combine
 
-Combines two recursive tree structures using a binary operator `op` to resolve conflicts at the leaf nodes.
+Combines two recursive tree structures using a binary operator `op` to resolve conflicts at decision boundaries (leaves,
+structural mismatches such as a dict vs. a list, or matching containers halted by `stop_when`).
 
-This is a powerful generalization of `merge`. It recursively walks two tree structures and applies the `op` only when it
-encounters a conflict at the leaf nodes (e.g., two scalars at the same path, or a structural mismatch like a dict vs a
-list).
+This is a powerful generalization of `merge`. It recursively walks two tree structures and applies `op` whenever it
+encounters a conflict or a stopped container boundary.
 
 You can pass a custom callable `(old, new) -> resolved` or use one of the pre-built strategies from the resolver enums:
 `Resolver` (structural), `LogicalResolver` (bitwise/sets), or `NumericResolver` (math).
@@ -71,13 +71,16 @@ Start with the simplest tier that matches your domain:
 1. **Presets:** `StopRule.DEEP` (default, same as `None`), `StopRule.MAPPINGS_ONLY` (descends `dict`s, treats `list`s as
    atomic — container-descent semantics only, not RFC 7396 `null` deletion), and `StopRule.SHALLOW` (merges root keys
    only; all child collections are atomic).
-2. **Path & Depth:** `StopRule.at(*segments)` (exact lineage, supports `ANY` and `/` chaining),
-   `StopRule.under(*segments)` (inclusive prefix; combine with `&`), `StopRule.at_key(*keys)`, and
-   `StopRule.from_depth(d)`.
+2. **Type, Path & Depth:** `StopRule.of_type(*types)` (matches runtime-checkable classes/protocols; `dict`/`list`
+   subclasses descend and normalize to plain `dict`/`list` unless halted), `StopRule.at(*segments)` (exact lineage,
+   supports `ANY` and `/` chaining), `StopRule.under(*segments)` (inclusive prefix; combine with `&`),
+   `StopRule.at_key(*keys)`, and `StopRule.from_depth(d)`.
 3. **Shape & Relational:** `StopRule.has_keys(*keys)` (value objects), `StopRule.EMPTY` (bilateral empty resets), and
    `StopRule.diff_key(key)` (discriminated unions).
-4. **Custom Callables:** Any `(t1, t2, ctx: PathContext) -> bool` callable, optionally wrapped in `StopRule(fn)` and
-   composed with `|`, `&`, and `~`.
+4. **Custom Callables:** Any `(t1, t2, ctx: PathContext) -> bool` callable, optionally wrapped in
+   `StopRule(fn, needs_context=...)` and composed with `|`, `&`, and `~`. `PathContext` exposes `lineage`, `depth`,
+   `key`, `child()`, and `lens` (check `ctx.depth > 0` rather than `ctx.key is not None` because literal `None` dict
+   keys also yield `key is None`).
 
 ```text
 {'user': {'profile': {'name': 'Alice'}}}
@@ -121,14 +124,44 @@ from_depth(2) -> merges root and 'user'; stops at 'profile'
         stop_when=rule,
     )
     # combined['price'] == {'amount': 90, 'currency': 'EUR'}
-    # metrics['CONFLICT_COUNT']['price'] == 1
-    # metrics['PROVENANCE']['price'] == 1
+    # combined['shape'] == {'type': 'rect', 'w': 3, 'h': 4}  ('r' is not leaked)
+    # combined['users'] == [{'address': {'city': 'NYC'}}]     ('zip' is not leaked)
+    # metrics['CONFLICT_COUNT'] == {'price': 1, 'shape': 1, 'users': [{'address': 1}]}
+    # metrics['PROVENANCE'] == {'price': 1, 'shape': 1, 'users': [{'address': 1}]}
     ```
+
+!!! warning "Common Pitfalls with `stop_when`"
+
+    - **Operator precedence (`~` > `/` > `&` > `|`):** Always parenthesize `~(StopRule.at('a') / 'b')`; omitting
+      parentheses parses as `(~StopRule.at('a')) / 'b'` and raises `TypeError`.
+    - **Standalone `~rule` stops at root:** `stop_when` is evaluated at `depth == 0`, so `~StopRule.at_key('config')`
+      returns `True` at the root and halts the entire merge.
+    - **Negating a `dict`-only rule leaks into lists:** `~StopRule.has_keys('a')` also returns `True` for every
+      `(list, list)` pair because `has_keys()` returns `False` on lists.
+    - **Associativity scope:** Only pure path/depth rules and exact container-type rules (`StopRule.of_type(list)`) are
+      associative. Content-dependent rules (`EMPTY`, `has_keys`, `diff_key`) and subtype rules (`of_type(SubDict)`)
+      follow left-fold patch semantics.
+    - **Empty resets at the root:** `StopRule.EMPTY` stops when either root is `{}` or `[]`. Pair with
+      `StopRule.from_depth(1) & StopRule.EMPTY` to preserve root `{}` as an identity element.
+    - **Partial-patch trade-off:** `has_keys('amount', 'currency')` stops when *either* dict matches, and `diff_key()`
+      stops when a key is present on only one side, so partial patches drop unmentioned fields under `Resolver.LAST`.
+    - **Live container aliasing & non-mutation:** `combine()` returns live references to winning input containers and
+      unilateral branches. Never mutate `t1`/`t2` in place inside `stop_when` or `op` (doing so corrupts decision
+      metrics); copy inside `op` if you need output-to-input mutation isolation.
+    - **Matching container pairs only:** `stop_when` is never called on `MISSING`, scalars, or mismatched container
+      types (for example, `dict` vs. `list`).
+    - **`Resolver.UNION` & built-in container equality:** `Resolver.UNION` raises `TypeError: unhashable type` on
+      stopped `dict`/`list` atoms, and built-in `AUDIT`/`CONFLICT_COUNT`/`CHANGELOG`/`CHANGE_COUNT` compare stopped
+      containers with Python `==` (for example, `{'type': True} == {'type': 1}` reports `'clean'`/`0` even when
+      `diff_key('type')` stopped).
 
 ### Decision Metrics
 
 You can optionally extract side-channel metadata companion trees about **how** the combination occurred (e.g., tracking
 provenance, conflict audits, or mutation changelogs) in a single high-performance recursive traversal pass.
+
+To do this, pass any non-`str`/`bytes` iterable of strategies (`DecisionMetric`) or custom callbacks to the
+`decision_metrics` parameter. When passed, `combine` will return a 2-tuple: `(combined_tree, metrics_dict)`.
 
 Decision metrics mirror the **decision tree**, not necessarily the output data tree: whenever conflict resolution
 produces or stops at a container (`dict` or `list`), each metric is emitted once at that decision boundary.
@@ -139,36 +172,16 @@ produces or stops at a container (`dict` or `list`), each metric is emitted once
 | `{'a': {'__conflict__': (1, 99)}}` (`Resolver.MARK`) | `{'a': 1}` |
 | `{'b': 2}` (`'a'` dropped by `Resolver.VOID`) | `{'b': 0}` (`'a'` omitted; list slots retain `MISSING`) |
 
-!!! warning "Common Pitfalls with `stop_when`"
-
-    - **Operator precedence (`~` > `/` > `&` > `|`):** Always parenthesize `~(StopRule.at('a') / 'b')`; omitting
-      parentheses parses as `(~StopRule.at('a')) / 'b'` and raises `TypeError`.
-    - **Standalone `~rule` stops at root:** `stop_when` is evaluated at `depth == 0`, so `~StopRule.at_key('config')`
-      returns `True` at the root and halts the entire merge.
-    - **Associativity scope:** Only pure path/depth rules and exact container-type rules (`StopRule.of_type(list)`) are
-      associative. Content-dependent rules (`EMPTY`, `has_keys`, `diff_key`) and subtype rules (`of_type(SubDict)`)
-      follow left-fold patch semantics.
-    - **Empty resets at the root:** `StopRule.EMPTY` stops when either root is `{}` or `[]`. Pair with
-      `StopRule.from_depth(1) & StopRule.EMPTY` to preserve root `{}` as an identity element.
-    - **Partial-patch trade-off:** `has_keys('amount', 'currency')` stops when *either* dict matches, so a partial
-      patch drops unmentioned fields under `Resolver.LAST`.
-    - **Live container aliasing:** `combine()` returns live references to winning input containers and unilateral
-      branches. Copy inside `op` if you need mutation isolation.
-    - **Strictly binary domain:** `stop_when` is never called on `MISSING`, scalars, or mismatched container types.
-
-To do this, pass any non-`str`/`bytes` iterable of strategies (`DecisionMetric`) or custom callbacks to the
-`decision_metrics` parameter. When passed, `combine` will return a 2-tuple: `(combined_tree, metrics_dict)`.
-
 Built-in metric strategies include:
 
 * `DecisionMetric.AUDIT`: Produces conflict log descriptions (e.g., `"conflict: 10 vs 20 -> 20"` or `"clean"`).
 * `DecisionMetric.CHANGELOG`: Tracks mutation status relative to `tree1` (`"added"`, `"updated"`, `"unchanged"`).
 * `DecisionMetric.CHANGE_COUNT`: Counts the number of value modifications or additions relative to `tree1` (`1` if
   added/updated, `0` if unchanged).
-* `DecisionMetric.CONFLICT_COUNT`: Counts the number of actual leaf conflict resolutions (`1` if a conflict occurred,
-  `0` if clean).
+* `DecisionMetric.CONFLICT_COUNT`: Counts the number of conflict resolutions at decision boundaries (`1` if a conflict
+  occurred, `0` if clean).
 * `DecisionMetric.PROVENANCE`: Tracks which tree (0: `tree1`, 1: `tree2`, `None`: composite/aggregative conflict) each
-  leaf came from.
+  decision boundary came from.
 
 !!! Example "Extracting decision metrics in a single pass"
 

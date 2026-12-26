@@ -2,13 +2,16 @@ import copy
 import pickle
 from dataclasses import FrozenInstanceError
 from enum import StrEnum
+from typing import Protocol, runtime_checkable
 
 import pytest
 
+import mappingtools
 from mappingtools.optics import Lens
 from mappingtools.traversal import (
     ANY,
     PathContext,
+    PathRule,
     StopPredicate,
     StopRule,
     TraversalMode,
@@ -20,14 +23,17 @@ from mappingtools.typing import CombineContainer
 
 def test_traversal_package_exports_are_backwards_compatible():
     # Arrange / Act / Assert
+    assert mappingtools.traversal is not None
+    assert 'traversal' in mappingtools.__all__
     assert TraversalMode.MAPPING.value == 'mapping'
     assert TraversalModeRegistry is not None
     assert callable(traversal_mode)
     assert StopPredicate is not None
+    assert PathRule is not None
     assert CombineContainer is not None
 
 
-def test_path_context_properties_and_lens():
+def test_path_context_properties_validation_and_bool_int_equality():
     # Arrange
     root = PathContext()
     none_key_ctx = root.child(None)
@@ -50,6 +56,18 @@ def test_path_context_properties_and_lens():
     assert isinstance(nested.lens, Lens)
     assert nested.lens.get(data) == {'city': 'TLV'}
 
+    # bool vs int distinctness in equality and hashing
+    false_ctx = PathContext(('items', False))
+    zero_ctx = PathContext(('items', 0))
+    assert false_ctx != zero_ctx
+    assert len({false_ctx, zero_ctx}) == 2
+    assert (false_ctx == ('items', False)) is False
+
+    # Eager tuple validation
+    for bad_lineage in (['a', 'b'], 'users', 123):
+        with pytest.raises(TypeError, match='tuple'):
+            PathContext(bad_lineage)  # type: ignore[arg-type]
+
 
 def test_immutability_of_path_context_and_presets():
     # Arrange
@@ -64,23 +82,49 @@ def test_immutability_of_path_context_and_presets():
             preset.extra = 1  # type: ignore[attr-defined]
 
 
-def test_any_wildcard_preserves_identity_across_copy_and_pickle():
+def _top_level_pred(_t1, _t2, _ctx, /):
+    return False
+
+
+def test_any_wildcard_and_all_rule_classes_copy_and_pickle():
     # Arrange
-    rule = StopRule.at('users') / ANY / 'address'
+    rules = [
+        StopRule.DEEP,
+        StopRule.MAPPINGS_ONLY,
+        StopRule.SHALLOW,
+        StopRule.EMPTY,
+        StopRule.of_type(dict, list),
+        StopRule.at('users') / ANY / 'address',
+        StopRule.under('meta'),
+        StopRule.at_key('tags', 0, True),
+        StopRule.from_depth(2),
+        StopRule.has_keys('a', 'b'),
+        StopRule.diff_key('type'),
+        StopRule.of_type(list) | StopRule.at_key('tags'),
+        StopRule.under('meta') & StopRule.of_type(list),
+        ~StopRule.at_key('tags'),
+        StopRule(_top_level_pred),
+        StopRule(_top_level_pred, needs_context=False),
+    ]
+    ctx = PathContext(('users', 42, 'address'))
 
-    # Act
-    copied_any = copy.copy(ANY)
-    deepcopied_any = copy.deepcopy(ANY)
-    unpickled_any = pickle.loads(pickle.dumps(ANY))
-    deepcopied_rule = copy.deepcopy(rule)
-
-    # Assert
-    assert copied_any is ANY
-    assert deepcopied_any is ANY
-    assert unpickled_any is ANY
+    # Act / Assert
+    assert copy.copy(ANY) is ANY
+    assert copy.deepcopy(ANY) is ANY
+    assert pickle.loads(pickle.dumps(ANY)) is ANY
     assert repr(ANY) == 'ANY'
-    assert deepcopied_rule({}, {}, PathContext(('users', 42, 'address'))) is True
-    assert deepcopied_rule({}, {}, PathContext(('users', 42, 'name'))) is False
+
+    assert pickle.loads(pickle.dumps(ctx)) == ctx
+    assert copy.deepcopy(ctx) == ctx
+
+    for rule in rules:
+        dc = copy.deepcopy(rule)
+        unpickled = pickle.loads(pickle.dumps(rule))
+        assert dc == rule
+        assert unpickled == rule
+        assert dc.needs_context is rule.needs_context
+        assert unpickled.needs_context is rule.needs_context
+        assert unpickled({}, {}, ctx) is rule({}, {}, ctx)
 
 
 def test_presets_and_needs_context_hints():
@@ -112,13 +156,27 @@ def test_presets_and_needs_context_hints():
     assert StopRule.EMPTY({'a': 1}, {'b': 2}, root) is False
 
 
-def test_of_type_rule_and_subtype_matching():
+def test_of_type_rule_subtype_and_protocol_symmetry():
     # Arrange
     class SubDict(dict):
         pass
 
+    @runtime_checkable
+    class Tagged(Protocol):
+        tag: str
+
+    class PlainProto(Protocol):
+        tag: str
+
+    class MyDict(dict):
+        pass
+
     rule = StopRule.of_type(SubDict)
+    proto_rule = StopRule.of_type(Tagged)
     root = PathContext()
+    plain = MyDict(a=1)
+    tagged = MyDict(a=2)
+    tagged.tag = 'atomic'  # type: ignore[attr-defined]
 
     # Act / Assert
     assert rule(SubDict(a=1), {'a': 2}, root) is True
@@ -126,8 +184,19 @@ def test_of_type_rule_and_subtype_matching():
     assert rule(SubDict(a=1), SubDict(a=2), root) is True
     assert rule({'a': 1}, {'a': 2}, root) is False
 
+    # @runtime_checkable Protocol preserves (t1, t2) symmetry even when type(t1) is type(t2)
+    assert proto_rule(plain, tagged, root) is True
+    assert proto_rule(tagged, plain, root) is True
+    assert proto_rule(plain, plain, root) is False
 
-def test_path_rules_at_under_and_truediv():
+    # Non-runtime-checkable Protocol fails eagerly
+    with pytest.raises(TypeError, match='runtime-checkable'):
+        StopRule.of_type(PlainProto)
+    with pytest.raises(TypeError, match='runtime-checkable'):
+        StopRule.of_type(StopPredicate)
+
+
+def test_path_rules_at_under_truediv_and_bool_int_equality():
     # Arrange
     exact_root = StopRule.at()
     exact_path = StopRule.at('users') / ANY / 'meta'
@@ -135,6 +204,7 @@ def test_path_rules_at_under_and_truediv():
     intersected = prefix_path & StopRule.of_type(list)
 
     # Act / Assert
+    assert isinstance(exact_path, PathRule)
     assert exact_root({}, {}, PathContext()) is True
     assert exact_root({}, {}, PathContext(('a',))) is False
 
@@ -147,6 +217,26 @@ def test_path_rules_at_under_and_truediv():
 
     assert intersected([], [], PathContext(('meta', 'tags'))) is True
     assert intersected({}, {}, PathContext(('meta', 'inner'))) is False
+
+    # bool vs int distinctness in equality & hashing
+    false_path = StopRule.at('items', False)
+    zero_path = StopRule.at('items', 0)
+    assert false_path != zero_path
+    assert len({false_path, zero_path}) == 2
+    assert StopRule.under(True) != StopRule.under(1)
+    assert StopRule.at('items', False) != StopRule.under('items', False)
+
+    # Eager validation of unhashable / StopRule segments
+    with pytest.raises(TypeError, match='hashable'):
+        StopRule.at(['users', 'address'])
+    with pytest.raises(TypeError, match='hashable'):
+        StopRule.under({'a': 1})
+    with pytest.raises(TypeError, match='hashable'):
+        _ = StopRule.at('a') / ['b']
+    with pytest.raises(TypeError, match='StopRule'):
+        StopRule.at(StopRule.at('b'))
+    with pytest.raises(TypeError, match='StopRule'):
+        StopRule.under(StopRule.at('b'))
 
 
 def test_path_segment_bool_int_and_none_traps():
@@ -216,12 +306,72 @@ def test_content_rules_are_scalar_safe(scalar):
     assert StopRule.diff_key('k')(scalar, scalar, root) is False
 
 
-def test_combinators_flattening_negation_and_precedence():
+def test_stop_rule_wrapping_idempotency_needs_context_and_subclass_arity():
     # Arrange
-    def always_false(_t1, _t2, _ctx):
+    def fast_fn(_t1, _t2, _ctx, /):
         return False
 
-    def always_true(_t1, _t2, _ctx):
+    fast_fn.needs_context = False  # type: ignore[attr-defined]
+
+    class NoInitRule(StopRule):
+        def __call__(self, _t1, _t2, _ctx, /):
+            return False
+
+    # Act / Assert
+    assert StopRule(StopRule.DEEP) is StopRule.DEEP
+    assert StopRule(StopRule.MAPPINGS_ONLY) is StopRule.MAPPINGS_ONLY
+    wrapped = StopRule(fast_fn, needs_context=False)
+    assert wrapped.needs_context is False
+    assert (fast_fn | StopRule.of_type(list)).needs_context is False
+    assert (StopRule.of_type(list) | fast_fn).needs_context is False
+    assert (StopRule.of_type(list) & fast_fn).needs_context is False
+
+    with pytest.raises(TypeError, match='needs_context must be bool'):
+        StopRule(fast_fn, needs_context='false')  # type: ignore[arg-type]
+    with pytest.raises(TypeError) as exc_info:
+        StopRule()
+    assert '_PredicateRule' not in str(exc_info.value)
+    with pytest.raises(TypeError):
+        NoInitRule(123)  # type: ignore[call-arg]
+
+
+def test_stop_rule_readable_deterministic_repr():
+    # Arrange
+    def custom(_t1, _t2, _ctx, /):
+        return False
+
+    # Act / Assert
+    assert repr(StopRule.DEEP) == 'StopRule.DEEP'
+    assert repr(StopRule.EMPTY) == 'StopRule.EMPTY'
+    assert repr(StopRule.MAPPINGS_ONLY) == 'StopRule.MAPPINGS_ONLY'
+    assert repr(StopRule.SHALLOW) == 'StopRule.SHALLOW'
+    assert repr(StopRule.from_depth(2)) == 'StopRule.from_depth(2)'
+    assert repr(StopRule.of_type(dict, list)) == 'StopRule.of_type(dict, list)'
+    assert repr(StopRule.at('users', ANY, 'address')) == "StopRule.at('users', ANY, 'address')"
+    assert repr(StopRule.under('meta')) == "StopRule.under('meta')"
+    assert repr(StopRule.at_key('tags', 0, True)) == "StopRule.at_key(True, 0, 'tags')"
+    assert repr(StopRule.has_keys('currency', 'amount')) == "StopRule.has_keys('amount', 'currency')"
+    assert repr(StopRule.diff_key('type')) == "StopRule.diff_key('type')"
+    assert repr(StopRule(custom)) == 'StopRule(custom)'
+    assert repr(StopRule(custom, needs_context=False)) == 'StopRule(custom, needs_context=False)'
+    assert repr(StopRule.EMPTY | StopRule.SHALLOW) == '(StopRule.EMPTY | StopRule.SHALLOW)'
+    assert repr(StopRule.EMPTY & StopRule.SHALLOW) == '(StopRule.EMPTY & StopRule.SHALLOW)'
+    assert repr(~StopRule.EMPTY) == '~StopRule.EMPTY'
+
+
+def test_combinators_flattening_negation_short_circuit_and_precedence():
+    # Arrange
+    rhs_calls = 0
+
+    def always_false(_t1, _t2, _ctx, /):
+        return False
+
+    def always_true(_t1, _t2, _ctx, /):
+        return True
+
+    def spy_rhs(_t1, _t2, _ctx, /):
+        nonlocal rhs_calls
+        rhs_calls += 1
         return True
 
     r1 = StopRule.of_type(list)
@@ -240,6 +390,12 @@ def test_combinators_flattening_negation_and_precedence():
     for _ in range(1000):
         folded_and = folded_and & (~StopRule.of_type(list))
 
+    # Short-circuit verification
+    assert (StopRule(always_true) | spy_rhs)({}, {}, root) is True
+    assert rhs_calls == 0
+    assert (StopRule(always_false) & spy_rhs)({}, {}, root) is False
+    assert rhs_calls == 0
+
     # Assert
     assert or_with_callable([], [], root) is True
     assert or_with_callable({}, {}, root) is False
@@ -249,13 +405,16 @@ def test_combinators_flattening_negation_and_precedence():
     assert negated({}, {}, root) is True
     assert (StopRule.of_type(list) | StopRule.has_keys('a')).needs_context is False
     assert (StopRule.of_type(list) | StopRule.at_key('a')).needs_context is True
+    assert (StopRule.of_type(list) & StopRule.has_keys('a')).needs_context is False
+    assert (StopRule.of_type(list) & StopRule.at_key('a')).needs_context is True
     assert (~StopRule.of_type(list)).needs_context is False
     assert (~StopRule.at_key('a')).needs_context is True
+    assert (~StopRule.has_keys('a'))([], [], root) is True
     assert folded({}, {}, PathContext(('k_999',))) is True
     assert folded({}, {}, PathContext(('missing',))) is False
     assert folded_and({}, {}, root) is False
 
-    # Precedence & invalid operands
+    # Precedence & invalid operands on both RHS and LHS
     assert (~(StopRule.at('a') / 'b'))({}, {}, PathContext(('a', 'b'))) is False
     with pytest.raises(TypeError):
         _ = ~StopRule.at('a') / 'b'  # type: ignore[operator]
@@ -264,7 +423,11 @@ def test_combinators_flattening_negation_and_precedence():
     with pytest.raises(TypeError):
         _ = StopRule.of_type(list) | 'bad'  # type: ignore[operator]
     with pytest.raises(TypeError):
+        _ = 'bad' | StopRule.of_type(list)  # type: ignore[operator]
+    with pytest.raises(TypeError):
         _ = StopRule.of_type(list) & 123  # type: ignore[operator]
+    with pytest.raises(TypeError):
+        _ = 123 & StopRule.of_type(list)  # type: ignore[operator]
     with pytest.raises(TypeError):
         _ = StopRule('not_callable')  # type: ignore[arg-type]
 
@@ -273,7 +436,7 @@ def test_rule_factories_eager_validation():
     # Arrange / Act / Assert
     with pytest.raises(ValueError, match='at least one type'):
         StopRule.of_type()
-    with pytest.raises(TypeError, match='classes/types only'):
+    with pytest.raises(TypeError, match=r"Pass the object's type instead\."):
         StopRule.of_type(123)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match='at least one key'):
         StopRule.at_key()
@@ -281,6 +444,8 @@ def test_rule_factories_eager_validation():
         StopRule.at_key([])
     with pytest.raises(TypeError, match='not bool'):
         StopRule.from_depth(True)
+    with pytest.raises(TypeError, match='not bool'):
+        StopRule.from_depth(False)
     with pytest.raises(TypeError, match='int'):
         StopRule.from_depth(1.5)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match='non-negative'):

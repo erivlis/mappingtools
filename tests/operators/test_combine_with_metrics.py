@@ -374,3 +374,34 @@ def test_combine_metrics_container_identity_before_equality():
     assert fresh_combined == {'a': {'b': 1}}
     assert fresh_metrics['PROVENANCE'] == {'a': 1}
 
+
+def test_decision_metric_nullify_and_calculate_without_operator():
+    # Arrange
+    from mappingtools.typing import MISSING
+
+    tree = {'a': 1, 'b': [2, MISSING], 'c': {'d': 3}}
+
+    # Act
+    nullified = DecisionMetric.nullify(tree)
+    calculated = DecisionMetric.calculate(tree, side=0, decision_op=None)
+
+    # Assert
+    assert nullified == {'a': None, 'b': [None, MISSING], 'c': {'d': None}}
+    assert calculated == {'a': None, 'b': [None, MISSING], 'c': {'d': None}}
+
+
+def test_combine_provenance_scalar_determinism_without_interning_bias():
+    # Arrange
+    import json
+
+    payload = '{"small": 256, "big": 257, "text": "hello world", "pi": 1.5, "flag": true}'
+    t1 = json.loads(payload)
+    t2 = json.loads(payload)
+
+    # Act
+    combined, metrics = combine(t1, t2, Resolver.LAST, [DecisionMetric.PROVENANCE])
+
+    # Assert
+    assert combined == t1
+    assert metrics['PROVENANCE'] == {'small': 0, 'big': 0, 'text': 0, 'pi': 0, 'flag': 0}
+

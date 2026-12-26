@@ -302,3 +302,148 @@ def test_combine_associativity_boundaries():
         left_assoc = combine(combine(x, y, stop_when=rule), z, stop_when=rule)
         right_assoc = combine(x, combine(y, z, stop_when=rule), stop_when=rule)
         assert left_assoc != right_assoc
+
+
+def test_combine_under_at_key_list_bool_none_and_depth2():
+    # Arrange
+    t1 = {
+        'meta': {'tags': ['a', 'b'], 'inner': {'x': 1}},
+        'items': [{'k': 1, 'keep': 2}],
+        None: {'a': 1, 'b': 2},
+        'deep': {'mid': {'leaf': {'x': 1, 'y': 2}}},
+    }
+    t2 = {
+        'meta': {'tags': ['c'], 'inner': {'y': 2}},
+        'items': [{'k': 9}],
+        None: {'a': 9},
+        'deep': {'mid': {'leaf': {'x': 9}}},
+    }
+
+    # Act / Assert
+    res_under = combine(t1, t2, stop_when=StopRule.under('meta') & StopRule.of_type(list))
+    assert res_under['meta'] == {'tags': ['c'], 'inner': {'x': 1, 'y': 2}}
+
+    res_idx0 = combine({'items': [{'a': 1, 'b': 2}]}, {'items': [{'a': 9}]}, stop_when=StopRule.at_key(0))
+    res_false = combine({'items': [{'a': 1, 'b': 2}]}, {'items': [{'a': 9}]}, stop_when=StopRule.at_key(False))
+    assert res_idx0 == {'items': [{'a': 9}]}
+    assert res_false == {'items': [{'a': 9, 'b': 2}]}
+
+    res_none = combine(t1, t2, stop_when=StopRule.at_key(None))
+    assert res_none[None] == {'a': 9}
+
+    res_d2 = combine(t1, t2, stop_when=StopRule.from_depth(2))
+    assert res_d2['deep'] == {'mid': {'leaf': {'x': 9}}}
+
+
+def test_combine_multi_key_multi_type_list_subclass_and_partial_patch():
+    # Arrange
+    class SubDict(dict):
+        pass
+
+    class SubList(list):
+        pass
+
+    t1 = {'a': {'x': 1, 'y': 2}, 'b': {'x': 1, 'y': 2}, 'p': {'amount': 100, 'currency': 'USD'}}
+    t2 = {'a': {'x': 9}, 'b': {'x': 9}, 'p': {'amount': 90}}
+
+    # Act / Assert
+    assert combine(t1, t2, stop_when=StopRule.at_key('a', 'b'))['a'] == {'x': 9}
+    assert combine(t1, t2, stop_when=StopRule.has_keys('amount', 'currency'))['p'] == {'amount': 90}
+
+    s1 = {'d': SubDict(x=1, y=2), 'l': SubList([1, 2])}
+    s2 = {'d': SubDict(x=9), 'l': SubList([3])}
+    stopped = combine(s1, s2, stop_when=StopRule.of_type(SubDict, SubList))
+    assert stopped['d'] is s2['d']
+    assert stopped['l'] is s2['l']
+
+
+def test_combine_defaultdict_never_invokes_factory():
+    # Arrange
+    calls = 0
+
+    def factory():
+        nonlocal calls
+        calls += 1
+        return []
+
+    dd1 = defaultdict(factory, {'a': {'x': 1}, 'shared': {'type': 'a'}})
+    dd2 = defaultdict(factory, {'b': {'y': 2}, 'shared': {'type': 'b'}})
+    rule = StopRule.has_keys('only_in_one') | StopRule.diff_key('type')
+
+    # Act
+    result = combine(dd1, dd2, stop_when=rule)
+
+    # Assert
+    assert calls == 0
+    assert 'b' not in dd1
+    assert 'a' not in dd2
+    assert result == {'a': {'x': 1}, 'shared': {'type': 'b'}, 'b': {'y': 2}}
+
+
+def test_combine_stopped_containers_with_resolvers_and_metrics():
+    # Arrange
+    t1 = {'tags': ['a', 'b'], 'cfg': {'k': 1}}
+    t2 = {'tags': ['c'], 'cfg': {'k': 2}}
+    all_metrics = [
+        DecisionMetric.AUDIT,
+        DecisionMetric.CHANGELOG,
+        DecisionMetric.CHANGE_COUNT,
+        DecisionMetric.CONFLICT_COUNT,
+        DecisionMetric.PROVENANCE,
+    ]
+
+    # Act
+    combined, metrics = combine(
+        t1, t2, Resolver.LAST, all_metrics, stop_when=StopRule.MAPPINGS_ONLY | StopRule.at_key('cfg')
+    )
+    empty_combined, empty_metrics = combine(t1, t2, Resolver.LAST, [], stop_when=StopRule.MAPPINGS_ONLY)
+    custom_combined, custom_metrics = combine(
+        t1,
+        t2,
+        Resolver.FIRST,
+        [lambda a, b, r: (type(a).__name__, type(b).__name__, r is a)],
+        stop_when=StopRule.MAPPINGS_ONLY,
+    )
+    void_combined, void_metrics = combine(
+        t1, t2, Resolver.VOID, [DecisionMetric.PROVENANCE], stop_when=StopRule.MAPPINGS_ONLY | StopRule.at_key('cfg')
+    )
+
+    # Assert
+    assert combined == {'tags': ['c'], 'cfg': {'k': 2}}
+    assert metrics['CHANGELOG'] == {'tags': 'updated', 'cfg': 'updated'}
+    assert metrics['CHANGE_COUNT'] == {'tags': 1, 'cfg': 1}
+    assert metrics['CONFLICT_COUNT'] == {'tags': 1, 'cfg': 1}
+    assert metrics['PROVENANCE'] == {'tags': 1, 'cfg': 1}
+    assert metrics['AUDIT']['tags'].startswith('conflict: ')
+    assert empty_combined == combined
+    assert empty_metrics == {}
+    assert custom_combined['tags'] is t1['tags']
+    assert custom_metrics['<lambda>']['tags'] == ('list', 'list', True)
+    assert void_combined == {}
+    assert void_metrics == {'PROVENANCE': {}}
+
+    assert combine(t1, t2, Resolver.FIRST, stop_when=StopRule.MAPPINGS_ONLY)['tags'] is t1['tags']
+    assert combine(t1, t2, Resolver.NULL, stop_when=StopRule.MAPPINGS_ONLY)['tags'] is None
+    assert combine(t1, t2, Resolver.ALL, stop_when=StopRule.MAPPINGS_ONLY)['tags'] == (['a', 'b'], ['c'])
+    with pytest.raises(ValueError, match='mutually exclusive'):
+        combine(t1, t2, Resolver.FAIL, stop_when=StopRule.MAPPINGS_ONLY)
+    with pytest.raises(ValueError, match='Strict conflict'):
+        combine(t1, t2, Resolver.STRICT, stop_when=StopRule.MAPPINGS_ONLY)
+
+
+def test_combine_single_frame_handles_depth_over_600():
+    # Arrange
+    t1: dict = {'leaf': 1}
+    t2: dict = {'leaf': 2}
+    for _ in range(650):
+        t1 = {'next': t1}
+        t2 = {'next': t2}
+
+    # Act
+    result = combine(t1, t2, stop_when=None)
+
+    # Assert
+    node = result
+    for _ in range(650):
+        node = node['next']
+    assert node == {'leaf': 2}

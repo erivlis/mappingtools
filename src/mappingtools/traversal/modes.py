@@ -9,14 +9,16 @@ from typing import Any, TypeVar
 T = TypeVar('T')
 
 
-def _require_class_type(value: Any, *, caller: str) -> type:
+def _require_class_type(
+    value: Any,
+    *,
+    caller: str,
+    hint: str = "Register the object's type instead.",
+) -> type:
     if not isinstance(value, type):
         name = getattr(value, '__name__', repr(value))
         kind = type(value).__name__
-        raise TypeError(
-            f"{caller} accepts classes/types only; got {kind} '{name}'. "
-            "Register the object's type instead."
-        )
+        raise TypeError(f"{caller} accepts classes/types only; got {kind} '{name}'. {hint}")
     return value
 
 

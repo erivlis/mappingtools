@@ -10,11 +10,12 @@ from mappingtools.traversal.modes import (
     _require_class_type,
     traversal_mode,
 )
-from mappingtools.traversal.rules import ANY, StopPredicate, StopRule
+from mappingtools.traversal.rules import ANY, PathRule, StopPredicate, StopRule
 
 __all__ = [
     'ANY',
     'PathContext',
+    'PathRule',
     'StopPredicate',
     'StopRule',
     'TraversalMode',

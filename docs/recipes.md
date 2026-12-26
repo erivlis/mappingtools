@@ -138,6 +138,11 @@ You can find the executable code for all of these recipes in the
   Use the `combine` operator alongside the `Resolver`, `LogicalResolver`, and `NumericResolver` enums (or a custom callable)
   to deeply merge two trees while precisely controlling how collisions at the leaf level are resolved (e.g., `FAIL`, `ALL`, `AND`, `SUM`).
 
+- **[Controlled Descent with combine() - Recipe #33](https://github.com/erivlis/mappingtools/blob/main/recipes/recipe_33_controlled_descent_combine.py):**
+
+  Combine `StopRule.MAPPINGS_ONLY`, `StopRule.has_keys()`, and `StopRule.diff_key()` with `combine()` and
+  `DecisionMetric` to keep lists, value objects, and discriminated unions atomic during deep merges.
+
 ### Telemetry & Analytics
 
 - **[Profiling Config Access - Recipe #5](https://github.com/erivlis/mappingtools/blob/main/recipes/recipe_05_slow_config_profiling.py):**

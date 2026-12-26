@@ -227,7 +227,7 @@ def _change_metric(t1: Any, t2: Any, resolved: Any) -> str:
 
 
 def _conflict_count_metric(t1: Any, t2: Any, resolved: Any) -> int:
-    """Count the number of conflict leaves in the tree."""
+    """Count the number of conflicts at decision boundaries in the tree."""
     if t1 is MISSING or t2 is MISSING:
         return 0
     return 0 if _is_same_value(t1, t2) else 1
@@ -247,10 +247,11 @@ def _provenance_metric(t1: Any, t2: Any, resolved: Any) -> int | None:
         return 1
     if t2 is MISSING:
         return 0
-    if resolved is t1:
-        return 0
-    if resolved is t2:
-        return 1
+    if isinstance(resolved, (dict, list)):
+        if resolved is t1:
+            return 0
+        if resolved is t2:
+            return 1
     if _is_same_value(resolved, t1):
         return 0
     if _is_same_value(resolved, t2):
