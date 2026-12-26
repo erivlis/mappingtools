@@ -153,7 +153,8 @@ from_depth(2) -> merges root and 'user'; stops at 'profile'
     - **`Resolver.UNION` & built-in container equality:** `Resolver.UNION` raises `TypeError: unhashable type` on
       stopped `dict`/`list` atoms, and built-in `AUDIT`/`CONFLICT_COUNT`/`CHANGELOG`/`CHANGE_COUNT` compare stopped
       containers with Python `==` (for example, `{'type': True} == {'type': 1}` reports `'clean'`/`0` even when
-      `diff_key('type')` stopped).
+      `diff_key('type')` stopped). Use `Resolver.union(eq)` and `DecisionMetric.<MEMBER>.with_equivalence(eq)` — see
+      [Equivalence & Fingerprinting](equivalence.md).
 
 ### Decision Metrics
 

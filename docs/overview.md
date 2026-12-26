@@ -26,6 +26,19 @@ Below is a brief description of the main namespaces within the library:
     | **MeteredDict**        | A dictionary that tracks changes made to it.                                                                             |
     | **nested_defaultdict** | Creates a nested `defaultdict` with specified depth and factory.                                                         |
 
+=== ":lucide-fingerprint: Equivalence"
+
+    This namespace provides declarative structural equivalence, exact canonicalization, and versioned streaming TLV
+    fingerprinting.
+
+    | Symbol             | Description                                                                                                             |
+    |--------------------|-------------------------------------------------------------------------------------------------------------------------|
+    | **Equivalence**    | Immutable specification backing `equal()`, `canonicalize()`, `fingerprint()`, and `fingerprint_hex()` (`STRICT`/`JSON`). |
+    | **SequenceMode**   | Enum configuring sequence order and multiplicity semantics (`ORDERED`, `MULTISET`, `SET`).                              |
+    | **Hasher**         | Protocol for streaming fixed-width binary hash objects compatible with `hashlib` hashers.                               |
+    | **HasherFactory**  | Zero-argument callable type alias returning a fresh `Hasher` instance.                                                  |
+    | **FORMAT_VERSION** | Wire-format version constant (`1`) for versioned streaming TLV digests.                                                 |
+
 === ":lucide-square-asterisk: Operators"
 
     This namespace provides functions that perform operations on mappings.

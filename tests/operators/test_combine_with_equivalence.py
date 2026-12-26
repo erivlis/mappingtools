@@ -1,5 +1,10 @@
+import json
+import math
+import pickle
 from dataclasses import FrozenInstanceError
+from decimal import Decimal
 from functools import reduce
+from typing import Any
 
 import pytest
 
@@ -10,7 +15,11 @@ from mappingtools.traversal import StopRule
 from mappingtools.typing import MISSING
 
 
-def test_atom_union_contract_and_commutativity():
+def _project_decimal(value: Any) -> Any:
+    return ('Decimal', str(value)) if isinstance(value, Decimal) else value
+
+
+def test_atom_union_contract_immutability_pickle_and_commutativity():
     # Arrange
     eq = Equivalence(sequence_mode=SequenceMode.SET, case_sensitive=False)
     u1 = AtomUnion([['admin', 'ops'], ['viewer']], eq=eq)
@@ -23,18 +32,61 @@ def test_atom_union_contract_and_commutativity():
     assert u1 != [['admin', 'ops'], ['viewer']]
     assert AtomUnion([1, 2]) != (1, 2)
     assert AtomUnion([1, 2]) != [1, 2]
+    assert u1 == u1
     assert u1 == u_diff
     assert u1 != u2  # representative differs under strict equality
     assert len(u1) == 2
     assert ['OPS', 'ADMIN'] in u1
     assert ['guest'] not in u1
+    assert object() not in u1
+    assert Decimal('1.0') not in u1
     assert 'AtomUnion(' in repr(u1)
 
     with pytest.raises(TypeError, match='unhashable'):
         hash(u1)  # type: ignore[arg-type]
 
+    # Frozen slots and read-only _entries proxy
+    with pytest.raises(AttributeError):
+        u1._eq = Equivalence.JSON  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        u1._entries = {}  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        del u1._entries  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        u1._entries['x'] = 1  # type: ignore[index]
+
+    # Pickle roundtrip
+    unpickled = pickle.loads(pickle.dumps(u1))
+    assert unpickled == u1
+    assert ['OPS', 'ADMIN'] in unpickled
+
     # Resolver.ALL does not unpack AtomUnion
     assert combine({'x': u1}, {'x': 'scalar'}, op=Resolver.ALL) == {'x': (u1, 'scalar')}
+
+
+def test_atom_union_eq_with_normalizer_and_ignore_keys_and_contains_propagation():
+    # Arrange
+    eq_dec = Equivalence(normalizer=_project_decimal)
+    u_dec = AtomUnion([Decimal('1.0'), Decimal('2.0')], eq=eq_dec)
+
+    cyclic: dict[str, Any] = {}
+    cyclic['self'] = cyclic
+    eq_ignore = Equivalence(ignore_keys=['secret'])
+    u_ignore = AtomUnion([{'a': 1, 'secret': object()}, {'a': 2, 'secret': cyclic}], eq=eq_ignore)
+
+    def boom_normalizer(value: Any) -> Any:
+        if value == 'BOOM':
+            raise TypeError('normalizer bug')
+        return value
+
+    u_boom = AtomUnion(['ok'], eq=Equivalence(normalizer=boom_normalizer))
+
+    # Act / Assert
+    assert u_dec == u_dec
+    assert u_dec == AtomUnion([Decimal('2.0'), Decimal('1.0')], eq=eq_dec)
+    assert u_ignore == u_ignore
+    with pytest.raises(TypeError, match='normalizer bug'):
+        _ = 'BOOM' in u_boom
 
 
 def test_resolver_union_reuse_keep_and_associativity():
@@ -48,23 +100,32 @@ def test_resolver_union_reuse_keep_and_associativity():
     merged_first = union_first(['admin'], ['ADMIN'])
     merged_last = union_last(['admin'], ['ADMIN'])
     chained = reduce(union_first, [['a'], ['b'], ['A'], ['c']])
-    cross_eq = union_first(AtomUnion([['a'], ['A']], eq=other_eq), ['b'])
+    cross_left = union_first(AtomUnion([['a'], ['A']], eq=other_eq), ['b'])
+    cross_right = union_first(['b'], AtomUnion([['a'], ['A']], eq=other_eq))
 
     # Fast-path verification: same _eq reuses existing _entries without re-canonicalizing
     acc = union_first(['a'], ['b'])
     acc_next = union_first(acc, ['c'])
 
+    # ignore_keys=[True] vs [1] must NOT share the fast path
+    eq_int = Equivalence(ignore_keys=[1])
+    eq_bool = Equivalence(ignore_keys=[True])
+    no_poison = Resolver.union(eq_bool)(AtomUnion([{1: 'a'}, {}], eq=eq_int), {})
+
     # Assert
     assert list(merged_first) == [['admin']]
     assert list(merged_last) == [['ADMIN']]
     assert list(chained) == [['a'], ['b'], ['c']]
-    assert len(cross_eq) == 2
+    assert list(cross_left) == [['a'], ['b']]
+    assert list(cross_right) == [['b'], ['a']]
     assert list(acc_next) == [['a'], ['b'], ['c']]
+    assert len(no_poison) == 2
 
-    # Associativity for keep='first' and keep='last'
+    # Associativity for keep='first' and keep='last', including equivalent distinct atoms
     for fn in (union_first, union_last):
-        a, b, c = ['x'], ['y'], ['z']
-        assert fn(fn(a, b), c) == fn(a, fn(b, c))
+        for triple in ((['x'], ['y'], ['z']), (['a'], ['A'], ['b'])):
+            a, b, c = triple
+            assert fn(fn(a, b), c) == fn(a, fn(b, c))
 
     # Validation
     with pytest.raises(TypeError, match='Equivalence'):
@@ -132,11 +193,44 @@ def test_all_bound_decision_metrics_preserve_keys_and_semantics():
     assert metrics['PROVENANCE'] == {'tags': 1, 'only_left': 0, 'diff': 1, 'only_right': 1}
 
 
-def test_bound_decision_metric_custom_name_of_and_validation():
+def test_provenance_scalar_determinism_and_audit_truncation():
+    # Arrange
+    raw = '{"small": 256, "big": 257, "flag": true, "pi": 3.14, "s": "foo"}'
+    t1 = json.loads(raw)
+    t2 = json.loads(raw)
+    prov_strict = DecisionMetric.PROVENANCE.with_equivalence(Equivalence.STRICT)
+    prov_ci = DecisionMetric.PROVENANCE.with_equivalence(Equivalence(case_sensitive=False))
+    prov_json = DecisionMetric.PROVENANCE.with_equivalence(Equivalence.JSON)
+    audit_strict = DecisionMetric.AUDIT.with_equivalence(Equivalence.STRICT)
+
+    # Act
+    _, m_strict = combine(t1, t2, Resolver.LAST, [prov_strict])
+    _, m_ci = combine({'name': 'Alice'}, {'name': 'alice'}, Resolver.LAST, [prov_ci])
+    _, m_json = combine({'n': 1}, {'n': 1.0}, Resolver.LAST, [prov_json])
+    _, m_union = combine({'x': 1}, {'x': 2}, Resolver.union(Equivalence.STRICT), [prov_strict])
+
+    # Assert
+    assert m_strict['PROVENANCE'] == {'small': 0, 'big': 0, 'flag': 0, 'pi': 0, 's': 0}
+    assert prov_strict(math.nan, math.nan, math.nan) == 0
+    assert m_ci['PROVENANCE'] == {'name': 1}
+    assert m_json['PROVENANCE'] == {'n': 1}
+    assert m_union['PROVENANCE'] == {'x': None}
+    assert prov_strict('a', 'b', 'a') == 0
+    assert prov_strict('a', 'b', 'b') == 1
+    assert prov_strict('a', 'b', 'c') is None
+    with pytest.raises(TypeError, match='Unsupported type'):
+        prov_strict(Decimal('1'), Decimal('2'), Decimal('2'))
+
+    audit_msg = audit_strict(list(range(200)), list(range(200, 400)), list(range(200, 400)))
+    assert '...' in audit_msg
+
+
+def test_bound_decision_metric_custom_name_equality_pickle_and_validation():
     # Arrange
     ci = Equivalence(case_sensitive=False)
     strict = Equivalence.STRICT
     m_ci = DecisionMetric.CONFLICT_COUNT.with_equivalence(ci, name='CI_CONFLICTS')
+    m_ci_dup = DecisionMetric.CONFLICT_COUNT.with_equivalence(ci, name='CI_CONFLICTS')
     m_strict = DecisionMetric.CONFLICT_COUNT.with_equivalence(strict, name='STRICT_CONFLICTS')
     m_change = DecisionMetric.CHANGE_COUNT.with_equivalence(ci)
 
@@ -146,6 +240,13 @@ def test_bound_decision_metric_custom_name_of_and_validation():
 
     # Assert
     assert m_ci.__name__ == 'CI_CONFLICTS'
+    assert m_ci == m_ci_dup
+    assert hash(m_ci) == hash(m_ci_dup)
+    assert '<function' not in repr(m_ci)
+    assert '0x' not in repr(m_ci)
+    assert pickle.loads(pickle.dumps(m_ci)) == m_ci
+    assert m_ci.operator(t1=1, t2=2, resolved=2) == 1
+
     with pytest.raises(FrozenInstanceError):
         m_ci.extra = 1  # type: ignore[attr-defined]
     with pytest.raises(FrozenInstanceError):
@@ -157,6 +258,8 @@ def test_bound_decision_metric_custom_name_of_and_validation():
 
     with pytest.raises(TypeError, match='Equivalence'):
         DecisionMetric.AUDIT.with_equivalence('bad')  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match='str or None'):
+        DecisionMetric.AUDIT.with_equivalence(ci, name=123)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match='non-empty'):
         DecisionMetric.AUDIT.with_equivalence(ci, name='')
 

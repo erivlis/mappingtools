@@ -143,6 +143,11 @@ You can find the executable code for all of these recipes in the
   Combine `StopRule.MAPPINGS_ONLY`, `StopRule.has_keys()`, and `StopRule.diff_key()` with `combine()` and
   `DecisionMetric` to keep lists, value objects, and discriminated unions atomic during deep merges.
 
+- **[Structural Equivalence & Fingerprinting - Recipe #34](https://github.com/erivlis/mappingtools/blob/main/recipes/recipe_34_structural_equivalence.py):**
+
+  Configure `Equivalence` (including `SequenceMode.SET`, `ignore_keys`, `ignore_none_values`, and `normalizer=`) for
+  content-addressed cache keys, `Resolver.strict(eq)` / `Resolver.union(eq)`, and equivalence-bound `DecisionMetric`s.
+
 ### Telemetry & Analytics
 
 - **[Profiling Config Access - Recipe #5](https://github.com/erivlis/mappingtools/blob/main/recipes/recipe_05_slow_config_profiling.py):**

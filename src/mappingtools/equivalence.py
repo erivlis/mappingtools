@@ -9,9 +9,11 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from dataclasses import replace as dc_replace
 from enum import Enum
-from typing import Any, ClassVar, Final, Literal, Protocol, TypeAlias
+from functools import lru_cache
+from operator import itemgetter
+from typing import Any, ClassVar, Final, Protocol, TypeAlias
 
-from mappingtools.traversal.context import _patch_frozen_slots
+from mappingtools._compat import _patch_frozen_slots
 from mappingtools.typing import MISSING
 
 __all__ = [
@@ -23,12 +25,19 @@ __all__ = [
 ]
 
 FORMAT_VERSION: Final[int] = 1
-"""Wire-format version for streaming TLV fingerprints."""
+"""Wire-format version for versioned streaming TLV fingerprints.
+
+Digests produced by the default BLAKE2b factory embed `person=b'mt.eq.v1'`.
+Any backwards-incompatible change to tag bytes, framing, or canonical encoding
+increments this constant so old and new digests never silently collide.
+"""
 
 _PACK_U64 = struct.Struct('>Q').pack
 _PACK_F64 = struct.Struct('>d').pack
 _BLAKE2B_PERSON: Final[bytes] = b'mt.eq.v1'
-_REPR = reprlib.Repr()
+
+_EXACT_SCALAR_TYPES: Final[frozenset[type]] = frozenset((bool, int, float, str, bytes, bytearray))
+_EXACT_CONTAINER_TYPES: Final[frozenset[type]] = frozenset((dict, list, tuple, set, frozenset))
 
 _TAG_NONE: Final[bytes] = b'\x00'
 _TAG_FALSE: Final[bytes] = b'\x01'
@@ -57,6 +66,31 @@ _CANON_TRUE: Final[tuple[str, bool]] = ('bool', True)
 _CANON_NAN: Final[tuple[str]] = ('nan',)
 _CANON_MISSING: Final[tuple[str]] = ('missing',)
 _ABSENT: Final[object] = object()
+_UNSET: Final[object] = object()
+
+
+class _BoundedRepr(reprlib.Repr):
+    """Bounded repr formatter covering Mapping, sequence, and set subclasses."""
+
+    def repr1(self, x: Any, level: int) -> str:
+        t = type(x)
+        if t not in (dict, list, tuple, set, frozenset, str, bytes, bytearray):
+            if isinstance(x, Mapping):
+                return f"{t.__name__}({self.repr_dict(x, level)})"  # type: ignore[arg-type]
+            if isinstance(x, tuple):
+                return f"{t.__name__}({self.repr_tuple(x, level)})"
+            if isinstance(x, list):
+                return f"{t.__name__}({self.repr_list(x, level)})"
+            if isinstance(x, (set, frozenset)):
+                return f"{t.__name__}({self.repr_set(x, level)})"  # type: ignore[arg-type]
+        return super().repr1(x, level)
+
+
+_REPR = _BoundedRepr()
+
+
+class _UnsupportedTypeError(TypeError):
+    """Internal marker subclass distinguishing unsupported value types from normalizer TypeErrors."""
 
 
 class _AtomUnionBase(Collection[Any]):
@@ -79,35 +113,49 @@ class SequenceMode(Enum):
 
 
 class Hasher(Protocol):
-    """Minimal streaming hash object protocol compatible with hashlib hashers."""
+    """Minimal streaming hash object protocol compatible with `hashlib` hashers.
+
+    Custom hashers must produce fixed-width `bytes` digests for every call on a
+    given factory, because container and unordered-element digests are framed
+    without an explicit digest-length prefix. Only the default BLAKE2b factory
+    applies `person=b'mt.eq.v1'` domain separation; custom factories own their
+    own format/version namespacing.
+    """
 
     def update(self, data: bytes, /) -> None:
         """Feed bytes into the streaming hash state."""
         ...
 
     def digest(self) -> bytes:
-        """Return the finalized binary digest."""
+        """Return the finalized fixed-width binary digest."""
         ...
 
 
 HasherFactory: TypeAlias = Callable[[], Hasher]
-"""Zero-argument factory producing a fresh streaming Hasher instance."""
+"""Zero-argument factory producing a fresh streaming `Hasher` instance."""
 
 
 def _is_namedtuple(value: Any) -> bool:
-    return isinstance(value, tuple) and isinstance(getattr(type(value), '_fields', None), tuple)
+    t = type(value)
+    if t is tuple:
+        return False
+    return issubclass(t, tuple) and isinstance(getattr(t, '_fields', None), tuple)
 
 
 def _is_container(value: Any) -> bool:
+    t = type(value)
+    if t in _EXACT_CONTAINER_TYPES:
+        return True
+    if t in _EXACT_SCALAR_TYPES or value is None or value is MISSING:
+        return False
     return isinstance(value, (Mapping, list, tuple, set, frozenset, _AtomUnionBase))
 
 
 def _is_supported_value(value: Any) -> bool:
-    if value is None or value is MISSING:
+    t = type(value)
+    if t in _EXACT_SCALAR_TYPES or t in _EXACT_CONTAINER_TYPES or value is None or value is MISSING:
         return True
-    if type(value) in (bool, int, float, str, bytes, bytearray):
-        return True
-    return _is_container(value)
+    return isinstance(value, (Mapping, list, tuple, set, frozenset, _AtomUnionBase))
 
 
 def _type_id(value: Any) -> tuple[str, str]:
@@ -122,8 +170,20 @@ def _encode_int(value: int) -> bytes:
 
 
 def _encode_str(value: str) -> bytes:
-    raw = value.encode('utf-8')
+    raw = value.encode('utf-8', errors='surrogatepass')
     return _TAG_STR + _PACK_U64(len(raw)) + raw
+
+
+@lru_cache(maxsize=256)
+def _encoded_type_prefix(cls: type) -> bytes:
+    return _TAG_TYPED_CONTAINER + _encode_str(cls.__module__) + _encode_str(cls.__qualname__)
+
+
+def _finalize_digest(h: Hasher) -> bytes:
+    digest = h.digest()
+    if not isinstance(digest, bytes):
+        raise TypeError(f"Hasher.digest() must return bytes, got {type(digest).__name__}")
+    return digest
 
 
 def _format_atom(value: Any) -> str:
@@ -135,20 +195,10 @@ def _check_bool(value: Any, name: str) -> None:
         raise TypeError(f"{name} must be bool, got {type(value).__name__}")
 
 
-def _validate_eq(eq: Any) -> 'Equivalence':
-    if not isinstance(eq, Equivalence):
-        raise TypeError(f"Expected Equivalence instance, got {type(eq).__name__}")
-    return eq
-
-
-def _validate_keep(keep: Any) -> Literal['first', 'last']:
-    if keep not in ('first', 'last'):
-        raise ValueError(f"keep must be 'first' or 'last', got {keep!r}")
-    return keep
-
-
 def _raise_unsupported(value: Any) -> Any:
-    raise TypeError(f"Unsupported type for Equivalence: {type(value).__name__}; pass a normalizer= to project it.")
+    raise _UnsupportedTypeError(
+        f"Unsupported type for Equivalence: {type(value).__name__}; pass a normalizer= to project it."
+    )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -159,26 +209,58 @@ class Equivalence:
     `equal()` (short-circuiting, 0%-collision equality), `canonicalize()` (exact
     immutable tuple keys), `fingerprint()` (versioned streaming TLV digest), and
     `fingerprint_hex()` (lowercase hexadecimal digest string).
+
+    Hardwired invariants guarantee every `Equivalence` is reflexive, symmetric,
+    and transitive: `bool` is always distinct from `int`/`float`, `-0.0` always
+    canonicalizes to `+0.0`, `NaN` always matches `NaN`, and duplicate normalized
+    mapping keys always raise `ValueError`.
     """
 
     sequence_mode: SequenceMode = SequenceMode.ORDERED
+    """Ordering and multiplicity rule for `list` and plain `tuple` sequences (`NamedTuple` always keeps order)."""
+
     ordered_mappings: bool = False
+    """If `True`, mapping entry order participates in equivalence and fingerprinting."""
+
     case_sensitive: bool = True
+    """If `False`, string values are normalized via `str.casefold()`."""
+
     key_case_sensitive: bool | None = None
-    ignore_keys: frozenset[Any] = frozenset()
+    """Case-sensitivity override for mapping keys; `None` inherits `case_sensitive`."""
+
+    ignore_keys: Iterable[Any] = field(default=(), compare=False)
+    """Non-`str`/`bytes` iterable of mapping keys to ignore, normalized in key context without Python `bool`/`int`
+    conflation (for example, `[1, True]` keeps both keys distinct). Equality and hashing compare the canonicalized set.
+    """
+
     ignore_none_values: bool = False
+    """If `True`, mapping entries whose post-`normalizer` value is `None` are dropped (lists are unaffected)."""
+
     strict_numeric_types: bool = True
+    """If `False`, finite integral `float` values unify with equal `int` values (`1 == 1.0`, never `bool`)."""
+
     strict_container_types: bool = True
+    """If `False`, container kinds ignore subclass/concrete type identity (`list == tuple`, `dict == OrderedDict`).
+    `NamedTuple` always preserves its type id and field order.
+    """
+
     float_precision: int | None = None
+    """Optional non-negative decimal precision using transitive IEEE-754 banker's rounding (`round(v, n)`)."""
+
     normalizer: Callable[[Any], Any] | None = None
+    """Optional pure, deterministic, non-mutating projection invoked at most once per visited node on entry."""
 
     _effective_key_case_sensitive: bool = field(init=False, repr=False, compare=False)
-    _canonical_ignore_keys: frozenset[Any] = field(init=False, repr=False, compare=False)
+    _canonical_ignore_keys: frozenset[Any] = field(init=False, repr=False, compare=True)
+    _ignored_str_keys: frozenset[str] = field(init=False, repr=False, compare=False)
     _has_mapping_filter: bool = field(init=False, repr=False, compare=False)
-    _has_key_norm: bool = field(init=False, repr=False, compare=False)
+    _has_str_key_norm: bool = field(init=False, repr=False, compare=False)
 
     STRICT: ClassVar['Equivalence']
+    """Strict preset (`Equivalence()`): strict numeric and container types, unordered mappings, ordered sequences."""
+
     JSON: ClassVar['Equivalence']
+    """JSON-value preset (`strict_numeric_types=False`, `strict_container_types=False`), keeping `bool` distinct."""
 
     def _validate_options(self) -> None:
         if not isinstance(self.sequence_mode, SequenceMode):
@@ -202,37 +284,79 @@ class Equivalence:
         if self.normalizer is not None and not callable(self.normalizer):
             raise TypeError(f"normalizer must be callable or None, got {type(self.normalizer).__name__}")
 
-    def _coerce_ignore_keys(self) -> frozenset[Any]:
+    def _coerce_ignore_keys(self) -> tuple[Any, ...]:
         if isinstance(self.ignore_keys, (str, bytes, bytearray)):
             raise TypeError('ignore_keys must be a non-string iterable of keys, not str/bytes.')
         if not isinstance(self.ignore_keys, Iterable):
             raise TypeError(f"ignore_keys must be iterable, got {type(self.ignore_keys).__name__}")
-        return self.ignore_keys if isinstance(self.ignore_keys, frozenset) else frozenset(self.ignore_keys)
+        return tuple(self.ignore_keys)
 
     def __post_init__(self) -> None:
         """Validate configuration fields and precompute normalized lookup state."""
         self._validate_options()
-        frozen_keys = self._coerce_ignore_keys()
-        object.__setattr__(self, 'ignore_keys', frozen_keys)
+        raw_keys = self._coerce_ignore_keys()
+        object.__setattr__(self, 'ignore_keys', raw_keys)
 
         eff_key_cs = self.case_sensitive if self.key_case_sensitive is None else self.key_case_sensitive
         object.__setattr__(self, '_effective_key_case_sensitive', eff_key_cs)
         object.__setattr__(self, '_canonical_ignore_keys', frozenset())
-        object.__setattr__(self, '_has_mapping_filter', bool(frozen_keys) or self.ignore_none_values)
-        object.__setattr__(
-            self,
-            '_has_key_norm',
-            (not eff_key_cs)
-            or (not self.strict_numeric_types)
-            or (self.float_precision is not None)
-            or (self.normalizer is not None),
-        )
-        if frozen_keys:
-            canon_ignored = frozenset(self._canon_node(k, eff_key_cs, set(), {}) for k in frozen_keys)
+        object.__setattr__(self, '_ignored_str_keys', frozenset())
+        object.__setattr__(self, '_has_mapping_filter', False)
+        object.__setattr__(self, '_has_str_key_norm', (not eff_key_cs) or (self.normalizer is not None))
+
+        if raw_keys:
+            canon_ignored = frozenset(self._canon_node(k, eff_key_cs, set(), {}, []) for k in raw_keys)
+            ignored_strs = frozenset(ck[1] for ck in canon_ignored if ck[0] == 'str')
             object.__setattr__(self, '_canonical_ignore_keys', canon_ignored)
+            object.__setattr__(self, '_ignored_str_keys', ignored_strs)
+            object.__setattr__(self, '_has_mapping_filter', bool(canon_ignored) or self.ignore_none_values)
+        else:
+            object.__setattr__(self, '_has_mapping_filter', self.ignore_none_values)
+
+    def __repr__(self) -> str:
+        """Return a concise, bounded representation naming presets or non-default fields."""
+        strict = getattr(Equivalence, 'STRICT', None)
+        json_eq = getattr(Equivalence, 'JSON', None)
+        if strict is not None and self == strict:
+            return 'Equivalence.STRICT'
+        if json_eq is not None and self == json_eq:
+            return 'Equivalence.JSON'
+        parts: list[str] = []
+        if self.sequence_mode is not SequenceMode.ORDERED:
+            parts.append(f"sequence_mode={self.sequence_mode!r}")
+        if self.ordered_mappings:
+            parts.append('ordered_mappings=True')
+        if not self.case_sensitive:
+            parts.append('case_sensitive=False')
+        if self.key_case_sensitive is not None:
+            parts.append(f"key_case_sensitive={self.key_case_sensitive!r}")
+        if self._canonical_ignore_keys:
+            parts.append(f"ignore_keys={_format_atom(self.ignore_keys)}")
+        if self.ignore_none_values:
+            parts.append('ignore_none_values=True')
+        if not self.strict_numeric_types:
+            parts.append('strict_numeric_types=False')
+        if not self.strict_container_types:
+            parts.append('strict_container_types=False')
+        if self.float_precision is not None:
+            parts.append(f"float_precision={self.float_precision!r}")
+        if self.normalizer is not None:
+            parts.append(f"normalizer={_format_atom(self.normalizer)}")
+        return f"Equivalence({', '.join(parts)})"
 
     def replace(self, **changes: Any) -> 'Equivalence':
-        """Return a new Equivalence with the specified fields replaced."""
+        """Return a new `Equivalence` with the specified fields replaced.
+
+        Args:
+            **changes: Field overrides matching `Equivalence` keyword arguments.
+
+        Returns:
+            A validated `Equivalence` instance with the requested overrides applied.
+
+        Raises:
+            TypeError: If an unknown field or invalid option type is supplied.
+            ValueError: If an option value fails validation (for example, negative `float_precision`).
+        """
         return dc_replace(self, **changes)
 
     def _normalize_float(self, value: float) -> tuple[Any, ...]:
@@ -244,21 +368,9 @@ class Equivalence:
             value = round(value, self.float_precision)
         if value == 0.0:
             value = 0.0
-        if not self.strict_numeric_types and value.is_integer():
+        if not self.strict_numeric_types and isinstance(value, float) and value.is_integer():
             return ('int', int(value))
         return ('float', value)
-
-    def _apply_normalizer(self, raw: Any, ancestors: set[int]) -> tuple[Any, bool]:
-        if self.normalizer is None:
-            return raw, False
-        node = self.normalizer(raw)
-        if node is not raw and _is_container(node):
-            nid = id(node)
-            if nid in ancestors:
-                raise ValueError('Circular reference detected during equivalence evaluation')
-            ancestors.add(nid)
-            return node, True
-        return node, False
 
     def _canon_node(
         self,
@@ -266,31 +378,50 @@ class Equivalence:
         active_cs: bool,
         ancestors: set[int],
         memo: dict[tuple[int, bool], tuple[Any, ...]],
+        keep_alive: list[Any],
+        pre_node: Any = _UNSET,
     ) -> tuple[Any, ...]:
-        raw_is_container = _is_container(raw)
-        memo_key = (id(raw), active_cs)
-        if raw_is_container:
-            if memo_key[0] in ancestors:
+        raw_is_c = _is_container(raw)
+        norm = self.normalizer
+        track_raw = raw_is_c or norm is not None
+        raw_id = 0
+        memo_key: tuple[int, bool] | None = None
+        if track_raw:
+            raw_id = id(raw)
+            if raw_id in ancestors:
                 raise ValueError('Circular reference detected during equivalence evaluation')
+            memo_key = (raw_id, active_cs)
             cached = memo.get(memo_key)
             if cached is not None:
                 return cached
-            ancestors.add(memo_key[0])
 
-        added_norm_id: int | None = None
+        if pre_node is not _UNSET:
+            node = pre_node
+        elif norm is not None:
+            node = norm(raw)
+        else:
+            node = raw
+
+        added_norm = (node is not raw) and _is_container(node)
+        pin_raw = raw_is_c or added_norm
+        node_id = id(node) if added_norm else 0
+        if added_norm and node_id in ancestors:
+            raise ValueError('Circular reference detected during equivalence evaluation')
+        if pin_raw:
+            ancestors.add(raw_id)
+        if added_norm:
+            ancestors.add(node_id)
         try:
-            node, added_norm = self._apply_normalizer(raw, ancestors)
-            if added_norm:
-                added_norm_id = id(node)
-            result = self._canon_dispatch(node, active_cs, ancestors, memo)
+            result = self._canon_dispatch(node, active_cs, ancestors, memo, keep_alive)
         finally:
-            if added_norm_id is not None:
-                ancestors.discard(added_norm_id)
-            if raw_is_container:
-                ancestors.discard(memo_key[0])
+            if added_norm:
+                ancestors.discard(node_id)
+            if pin_raw:
+                ancestors.discard(raw_id)
 
-        if raw_is_container:
-            memo[memo_key] = result
+        if pin_raw:
+            memo[(raw_id, active_cs)] = result
+            keep_alive.append(raw)
         return result
 
     def _canon_mapping(
@@ -299,14 +430,15 @@ class Equivalence:
         active_cs: bool,
         ancestors: set[int],
         memo: dict[tuple[int, bool], tuple[Any, ...]],
+        keep_alive: list[Any],
     ) -> tuple[Any, ...]:
         seen_keys: set[tuple[Any, ...]] = set()
         entries: list[tuple[tuple[Any, ...], tuple[Any, ...]]] = []
         for raw_k, raw_v in node.items():
-            ck = self._canon_node(raw_k, self._effective_key_case_sensitive, ancestors, memo)
+            ck = self._canon_node(raw_k, self._effective_key_case_sensitive, ancestors, memo, keep_alive)
             if ck in self._canonical_ignore_keys:
                 continue
-            cv = self._canon_node(raw_v, active_cs, ancestors, memo)
+            cv = self._canon_node(raw_v, active_cs, ancestors, memo, keep_alive)
             if self.ignore_none_values and cv is _CANON_NONE:
                 continue
             if ck in seen_keys:
@@ -322,8 +454,9 @@ class Equivalence:
         active_cs: bool,
         ancestors: set[int],
         memo: dict[tuple[int, bool], tuple[Any, ...]],
+        keep_alive: list[Any],
     ) -> tuple[Any, ...]:
-        items = [self._canon_node(v, active_cs, ancestors, memo) for v in node]
+        items = [self._canon_node(v, active_cs, ancestors, memo, keep_alive) for v in node]
         if self.sequence_mode is SequenceMode.ORDERED:
             inner: tuple[Any, ...] = ('seq', tuple(items))
         elif self.sequence_mode is SequenceMode.MULTISET:
@@ -338,6 +471,7 @@ class Equivalence:
         active_cs: bool,
         ancestors: set[int],
         memo: dict[tuple[int, bool], tuple[Any, ...]],
+        keep_alive: list[Any],
     ) -> tuple[Any, ...]:
         if node is None:
             return _CANON_NONE
@@ -355,21 +489,36 @@ class Equivalence:
         if t in (bytes, bytearray):
             return ('bytes', bytes(node))
         if isinstance(node, _AtomUnionBase):
-            return ('atom_union', frozenset(self._canon_node(v, active_cs, ancestors, memo) for v in node))
+            return ('atom_union', frozenset(self._canon_node(v, active_cs, ancestors, memo, keep_alive) for v in node))
         if _is_namedtuple(node):
-            return ('namedtuple', _type_id(node), tuple(self._canon_node(v, active_cs, ancestors, memo) for v in node))
+            return (
+                'namedtuple',
+                _type_id(node),
+                tuple(self._canon_node(v, active_cs, ancestors, memo, keep_alive) for v in node),
+            )
         if isinstance(node, (list, tuple)):
-            return self._canon_sequence(node, active_cs, ancestors, memo)
+            return self._canon_sequence(node, active_cs, ancestors, memo, keep_alive)
         if isinstance(node, (set, frozenset)):
-            inner = ('py_set', frozenset(self._canon_node(v, active_cs, ancestors, memo) for v in node))
+            inner = ('py_set', frozenset(self._canon_node(v, active_cs, ancestors, memo, keep_alive) for v in node))
             return ('typed', _type_id(node), inner) if self.strict_container_types else inner
         if isinstance(node, Mapping):
-            return self._canon_mapping(node, active_cs, ancestors, memo)
+            return self._canon_mapping(node, active_cs, ancestors, memo, keep_alive)
         return _raise_unsupported(node)
 
     def canonicalize(self, value: Any) -> tuple[Any, ...]:
-        """Return an exact, immutable, hashable canonical tuple with 0% collision risk."""
-        return self._canon_node(value, self.case_sensitive, set(), {})
+        """Return an exact, immutable, hashable canonical tuple with 0% collision risk.
+
+        Args:
+            value: Supported value (or custom value projected by `normalizer`).
+
+        Returns:
+            An immutable, hashable tuple representing the canonical equivalence class.
+
+        Raises:
+            TypeError: If an unsupported value type is encountered.
+            ValueError: If a circular reference or duplicate normalized mapping key is found.
+        """
+        return self._canon_node(value, self.case_sensitive, set(), {}, [])
 
     def _resolve_hasher_factory(
         self,
@@ -429,47 +578,65 @@ class Equivalence:
         ancestors: set[int],
         memo: dict[tuple[int, bool], bytes],
         canon_memo: dict[tuple[int, bool], tuple[Any, ...]],
+        keep_alive: list[Any],
         out: Callable[[bytes], None],
+        pre_node: Any = _UNSET,
     ) -> bool:
-        """Write TLV frame via out(). Return False if an unordered element digest was emitted."""
-        raw_is_container = _is_container(raw)
-        memo_key = (id(raw), active_cs)
-        if raw_is_container:
-            if memo_key[0] in ancestors:
+        """Write TLV frame via `out()`. Return `False` if an unordered element digest was emitted."""
+        raw_is_c = _is_container(raw)
+        norm = self.normalizer
+        track_raw = raw_is_c or norm is not None
+        raw_id = 0
+        memo_key: tuple[int, bool] | None = None
+        if track_raw:
+            raw_id = id(raw)
+            if raw_id in ancestors:
                 raise ValueError('Circular reference detected during equivalence evaluation')
+            memo_key = (raw_id, active_cs)
             cached = memo.get(memo_key)
             if cached is not None:
                 out(_TAG_CONTAINER_DIGEST + cached)
                 return False
-            ancestors.add(memo_key[0])
 
-        added_norm_id: int | None = None
+        if pre_node is not _UNSET:
+            node = pre_node
+        elif norm is not None:
+            node = norm(raw)
+        else:
+            node = raw
+
+        added_norm = (node is not raw) and _is_container(node)
+        pin_raw = raw_is_c or added_norm
+        node_id = id(node) if added_norm else 0
+        if added_norm and node_id in ancestors:
+            raise ValueError('Circular reference detected during equivalence evaluation')
+        if pin_raw:
+            ancestors.add(raw_id)
+        if added_norm:
+            ancestors.add(node_id)
         try:
-            node, added_norm = self._apply_normalizer(raw, ancestors)
-            if added_norm:
-                added_norm_id = id(node)
             if self._write_scalar(node, active_cs, out):
                 return True
             if not _is_container(node):
                 _raise_unsupported(node)
             h = factory()
-            self._write_container(node, active_cs, factory, ancestors, memo, canon_memo, h.update)
-            digest = h.digest()
+            self._write_container(node, active_cs, factory, ancestors, memo, canon_memo, keep_alive, h.update)
+            digest = _finalize_digest(h)
         finally:
-            if added_norm_id is not None:
-                ancestors.discard(added_norm_id)
-            if raw_is_container:
-                ancestors.discard(memo_key[0])
+            if added_norm:
+                ancestors.discard(node_id)
+            if pin_raw:
+                ancestors.discard(raw_id)
 
-        if raw_is_container:
-            memo[memo_key] = digest
+        if pin_raw:
+            memo[(raw_id, active_cs)] = digest
+            keep_alive.append(raw)
         out(_TAG_CONTAINER_DIGEST + digest)
         return False
 
     def _write_type_prefix(self, node: Any, write: Callable[[bytes], None]) -> None:
         if self.strict_container_types:
-            mod, qual = _type_id(node)
-            write(_TAG_TYPED_CONTAINER + _encode_str(mod) + _encode_str(qual))
+            write(_encoded_type_prefix(type(node)))
 
     def _write_sequence(
         self,
@@ -479,15 +646,18 @@ class Equivalence:
         ancestors: set[int],
         memo: dict[tuple[int, bool], bytes],
         canon_memo: dict[tuple[int, bool], tuple[Any, ...]],
+        keep_alive: list[Any],
         write: Callable[[bytes], None],
     ) -> None:
         self._write_type_prefix(node, write)
         if self.sequence_mode is SequenceMode.ORDERED:
             write(_TAG_SEQ + _PACK_U64(len(node)))
             for v in node:
-                self._hash_scalar_or_container(v, active_cs, factory, ancestors, memo, canon_memo, write)
+                self._hash_scalar_or_container(v, active_cs, factory, ancestors, memo, canon_memo, keep_alive, write)
             return
-        child_digests = [self._child_digest(v, active_cs, factory, ancestors, memo, canon_memo) for v in node]
+        child_digests = [
+            self._child_digest(v, active_cs, factory, ancestors, memo, canon_memo, keep_alive) for v in node
+        ]
         if self.sequence_mode is SequenceMode.SET:
             child_digests = sorted(set(child_digests))
             tag = _TAG_SET
@@ -498,6 +668,90 @@ class Equivalence:
         for d in child_digests:
             write(d)
 
+    def _encode_mapping_key(
+        self,
+        raw_k: Any,
+        ancestors: set[int],
+        memo: dict[tuple[int, bool], bytes],
+        canon_memo: dict[tuple[int, bool], tuple[Any, ...]],
+        keep_alive: list[Any],
+        factory: HasherFactory,
+    ) -> tuple[bool, bytes, Any, tuple[Any, ...] | None] | None:
+        norm = self.normalizer
+        eff_key_cs = self._effective_key_case_sensitive
+        canon_ignore = self._canonical_ignore_keys
+        ignored_strs = self._ignored_str_keys
+        pre_k: Any = _UNSET
+        ck: tuple[Any, ...] | None = None
+        if norm is None:
+            tk = type(raw_k)
+            if tk is str:
+                nk = raw_k if eff_key_cs else raw_k.casefold()
+                if ignored_strs and nk in ignored_strs:
+                    return None
+                return True, _encode_str(nk), pre_k, ck
+            if tk is int:
+                if canon_ignore and ('int', raw_k) in canon_ignore:
+                    return None
+                return True, _encode_int(raw_k), pre_k, ck
+            if canon_ignore:
+                ck = self._canon_node(raw_k, eff_key_cs, ancestors, canon_memo, keep_alive)
+                if ck in canon_ignore:
+                    return None
+        else:
+            if id(raw_k) in ancestors:
+                raise ValueError('Circular reference detected during equivalence evaluation')
+            pre_k = norm(raw_k)
+            if canon_ignore:
+                ck = self._canon_node(raw_k, eff_key_cs, ancestors, canon_memo, keep_alive, pre_node=pre_k)
+                if ck in canon_ignore:
+                    return None
+        k_chunks: list[bytes] = []
+        exact = self._hash_scalar_or_container(
+            raw_k, eff_key_cs, factory, ancestors, memo, canon_memo, keep_alive, k_chunks.append, pre_node=pre_k
+        )
+        k_bytes = k_chunks[0] if len(k_chunks) == 1 else b''.join(k_chunks)
+        return exact, k_bytes, pre_k, ck
+
+    def _record_unique_key(
+        self,
+        raw_k: Any,
+        k_bytes: bytes,
+        exact: bool,
+        pre_k: Any,
+        ck: tuple[Any, ...] | None,
+        ancestors: set[int],
+        canon_memo: dict[tuple[int, bool], tuple[Any, ...]],
+        keep_alive: list[Any],
+        seen_exact: set[bytes],
+        seen_containers: dict[bytes, list[tuple[Any, Any, tuple[Any, ...] | None]]],
+    ) -> bool:
+        if exact:
+            if k_bytes in seen_exact:
+                raise ValueError(f"Duplicate normalized mapping key: {_format_atom(raw_k)}")
+            seen_exact.add(k_bytes)
+            return False
+        bucket = seen_containers.get(k_bytes)
+        if bucket is None:
+            seen_containers[k_bytes] = [(raw_k, pre_k, ck)]
+            return False
+        eff_key_cs = self._effective_key_case_sensitive
+        resolved_ck = (
+            self._canon_node(raw_k, eff_key_cs, ancestors, canon_memo, keep_alive, pre_node=pre_k)
+            if ck is None
+            else ck
+        )
+        for idx, (prev_k, prev_pre_k, prev_ck) in enumerate(bucket):
+            if prev_ck is None:
+                prev_ck = self._canon_node(
+                    prev_k, eff_key_cs, ancestors, canon_memo, keep_alive, pre_node=prev_pre_k
+                )
+                bucket[idx] = (prev_k, prev_pre_k, prev_ck)
+            if prev_ck == resolved_ck:
+                raise ValueError(f"Duplicate normalized mapping key: {_format_atom(raw_k)}")
+        bucket.append((raw_k, pre_k, resolved_ck))
+        return True
+
     def _write_mapping(
         self,
         node: Mapping[Any, Any],
@@ -506,66 +760,85 @@ class Equivalence:
         ancestors: set[int],
         memo: dict[tuple[int, bool], bytes],
         canon_memo: dict[tuple[int, bool], tuple[Any, ...]],
+        keep_alive: list[Any],
         write: Callable[[bytes], None],
     ) -> None:
         self._write_type_prefix(node, write)
+        norm = self.normalizer
+        ignore_none = self.ignore_none_values
         seen_exact: set[bytes] = set()
-        seen_canon: set[tuple[Any, ...]] = set()
-        entries: list[tuple[bytes, bytes | None, Any]] = []
+        seen_containers: dict[bytes, list[tuple[Any, Any, tuple[Any, ...] | None]]] = {}
+        has_k_collision = False
+        entries: list[tuple[bytes, Any, Any]] = []
+
         for raw_k, raw_v in node.items():
-            k_buf = bytearray()
-            exact = self._hash_scalar_or_container(
-                raw_k, self._effective_key_case_sensitive, factory, ancestors, memo, canon_memo, k_buf.extend
-            )
-            k_bytes = bytes(k_buf)
-            ck: tuple[Any, ...] | None = None
-            if self._canonical_ignore_keys:
-                ck = self._canon_node(raw_k, self._effective_key_case_sensitive, ancestors, canon_memo)
-                if ck in self._canonical_ignore_keys:
-                    continue
-            v_bytes: bytes | None = None
-            if self.ignore_none_values:
-                v_buf = bytearray()
-                self._hash_scalar_or_container(raw_v, active_cs, factory, ancestors, memo, canon_memo, v_buf.extend)
-                if v_buf == _TAG_NONE:
-                    continue
-                v_bytes = bytes(v_buf)
-            self._record_unique_key(raw_k, k_bytes, exact, ck, ancestors, canon_memo, seen_exact, seen_canon)
-            entries.append((k_bytes, v_bytes, raw_v))
-        if self.ordered_mappings:
-            write(_TAG_ODICT + _PACK_U64(len(entries)))
-        else:
-            entries.sort(key=lambda e: e[0])
-            write(_TAG_DICT + _PACK_U64(len(entries)))
-        for k_bytes, v_bytes, raw_v in entries:
+            encoded_key = self._encode_mapping_key(raw_k, ancestors, memo, canon_memo, keep_alive, factory)
+            if encoded_key is None:
+                continue
+            exact, k_bytes, pre_k, ck = encoded_key
+
+            pre_v: Any = _UNSET
+            if ignore_none:
+                if norm is None:
+                    if raw_v is None:
+                        continue
+                else:
+                    if id(raw_v) in ancestors:
+                        raise ValueError('Circular reference detected during equivalence evaluation')
+                    pre_v = norm(raw_v)
+                    if pre_v is None:
+                        continue
+
+            if self._record_unique_key(
+                raw_k, k_bytes, exact, pre_k, ck, ancestors, canon_memo, keep_alive, seen_exact, seen_containers
+            ):
+                has_k_collision = True
+            entries.append((k_bytes, raw_v, pre_v))
+
+        if self.ordered_mappings or not has_k_collision:
+            if self.ordered_mappings:
+                write(_TAG_ODICT + _PACK_U64(len(entries)))
+            else:
+                entries.sort(key=itemgetter(0))
+                write(_TAG_DICT + _PACK_U64(len(entries)))
+            for k_bytes, raw_v, pre_v in entries:
+                write(_TAG_ENTRY + k_bytes)
+                self._hash_scalar_or_container(
+                    raw_v, active_cs, factory, ancestors, memo, canon_memo, keep_alive, write, pre_node=pre_v
+                )
+            return
+
+        # Rare key-digest collision: materialize value bytes for tied keys so ordering stays deterministic.
+        sortable: list[tuple[bytes, bytes, bytes | None, Any, Any]] = []
+        for k_bytes, raw_v, pre_v in entries:
+            bucket = seen_containers.get(k_bytes)
+            if bucket is not None and len(bucket) > 1:
+                v_chunks: list[bytes] = []
+                self._hash_scalar_or_container(
+                    raw_v,
+                    active_cs,
+                    factory,
+                    ancestors,
+                    memo,
+                    canon_memo,
+                    keep_alive,
+                    v_chunks.append,
+                    pre_node=pre_v,
+                )
+                v_bytes = v_chunks[0] if len(v_chunks) == 1 else b''.join(v_chunks)
+                sortable.append((k_bytes, v_bytes, v_bytes, raw_v, pre_v))
+            else:
+                sortable.append((k_bytes, b'', None, raw_v, pre_v))
+        sortable.sort(key=itemgetter(0, 1))
+        write(_TAG_DICT + _PACK_U64(len(entries)))
+        for k_bytes, _sort_v, v_bytes, raw_v, pre_v in sortable:
             write(_TAG_ENTRY + k_bytes)
             if v_bytes is not None:
                 write(v_bytes)
             else:
-                self._hash_scalar_or_container(raw_v, active_cs, factory, ancestors, memo, canon_memo, write)
-
-    def _record_unique_key(
-        self,
-        raw_k: Any,
-        k_bytes: bytes,
-        exact: bool,
-        ck: tuple[Any, ...] | None,
-        ancestors: set[int],
-        canon_memo: dict[tuple[int, bool], tuple[Any, ...]],
-        seen_exact: set[bytes],
-        seen_canon: set[tuple[Any, ...]],
-    ) -> None:
-        if exact:
-            if k_bytes in seen_exact:
-                raise ValueError(f"Duplicate normalized mapping key: {_format_atom(raw_k)}")
-            seen_exact.add(k_bytes)
-            return
-        resolved_ck = (
-            self._canon_node(raw_k, self._effective_key_case_sensitive, ancestors, canon_memo) if ck is None else ck
-        )
-        if resolved_ck in seen_canon:
-            raise ValueError(f"Duplicate normalized mapping key: {_format_atom(raw_k)}")
-        seen_canon.add(resolved_ck)
+                self._hash_scalar_or_container(
+                    raw_v, active_cs, factory, ancestors, memo, canon_memo, keep_alive, write, pre_node=pre_v
+                )
 
     def _write_container(
         self,
@@ -575,10 +848,13 @@ class Equivalence:
         ancestors: set[int],
         memo: dict[tuple[int, bool], bytes],
         canon_memo: dict[tuple[int, bool], tuple[Any, ...]],
+        keep_alive: list[Any],
         write: Callable[[bytes], None],
     ) -> None:
         if isinstance(node, _AtomUnionBase):
-            digests = sorted({self._child_digest(v, active_cs, factory, ancestors, memo, canon_memo) for v in node})
+            digests = sorted(
+                {self._child_digest(v, active_cs, factory, ancestors, memo, canon_memo, keep_alive) for v in node}
+            )
             write(_TAG_ATOM_UNION + _PACK_U64(len(digests)))
             for d in digests:
                 write(d)
@@ -587,20 +863,22 @@ class Equivalence:
             mod, qual = _type_id(node)
             write(_TAG_NAMED_TUPLE + _encode_str(mod) + _encode_str(qual) + _PACK_U64(len(node)))
             for v in node:
-                self._hash_scalar_or_container(v, active_cs, factory, ancestors, memo, canon_memo, write)
+                self._hash_scalar_or_container(v, active_cs, factory, ancestors, memo, canon_memo, keep_alive, write)
             return
         if isinstance(node, (list, tuple)):
-            self._write_sequence(node, active_cs, factory, ancestors, memo, canon_memo, write)
+            self._write_sequence(node, active_cs, factory, ancestors, memo, canon_memo, keep_alive, write)
             return
         if isinstance(node, (set, frozenset)):
             self._write_type_prefix(node, write)
-            digests = sorted({self._child_digest(v, active_cs, factory, ancestors, memo, canon_memo) for v in node})
+            digests = sorted(
+                {self._child_digest(v, active_cs, factory, ancestors, memo, canon_memo, keep_alive) for v in node}
+            )
             write(_TAG_PY_SET + _PACK_U64(len(digests)))
             for d in digests:
                 write(d)
             return
         if isinstance(node, Mapping):
-            self._write_mapping(node, active_cs, factory, ancestors, memo, canon_memo, write)
+            self._write_mapping(node, active_cs, factory, ancestors, memo, canon_memo, keep_alive, write)
             return
         _raise_unsupported(node)
 
@@ -612,10 +890,11 @@ class Equivalence:
         ancestors: set[int],
         memo: dict[tuple[int, bool], bytes],
         canon_memo: dict[tuple[int, bool], tuple[Any, ...]],
+        keep_alive: list[Any],
     ) -> bytes:
         h = factory()
-        self._hash_scalar_or_container(raw, active_cs, factory, ancestors, memo, canon_memo, h.update)
-        return h.digest()
+        self._hash_scalar_or_container(raw, active_cs, factory, ancestors, memo, canon_memo, keep_alive, h.update)
+        return _finalize_digest(h)
 
     def fingerprint(
         self,
@@ -626,19 +905,31 @@ class Equivalence:
     ) -> bytes:
         """Return a deterministic, versioned streaming TLV digest.
 
+        Uses `FORMAT_VERSION = 1` content-canonical framing (not RFC 8785 JCS)
+        and is not bound to this `Equivalence` configuration; namespace cache
+        keys explicitly when mixing specifications. The default BLAKE2b factory
+        injects `person=b'mt.eq.v1'`; a custom `hasher=` omits that
+        personalization and owns its own domain/version separation.
+
         Args:
-            value: Atom to fingerprint.
-            digest_size: BLAKE2b digest length in bytes (1..64, default 32).
+            value: Supported value (or custom value projected by `normalizer`).
+            digest_size: BLAKE2b digest length in bytes (`1..64`, default `32`).
                 Mutually exclusive with `hasher`.
-            hasher: Optional zero-argument factory returning a Hasher instance.
+            hasher: Optional zero-argument factory returning a fixed-width `Hasher`.
 
         Returns:
             Binary digest bytes.
+
+        Raises:
+            TypeError: If an unsupported value type, invalid `digest_size`/`hasher` type,
+                or non-`bytes` return value from `Hasher.digest()` is encountered.
+            ValueError: If `digest_size` is out of range, both `digest_size` and `hasher`
+                are supplied, or a circular reference / duplicate normalized key is found.
         """
         factory = self._resolve_hasher_factory(digest_size, hasher)
         h = factory()
-        self._hash_scalar_or_container(value, self.case_sensitive, factory, set(), {}, {}, h.update)
-        return h.digest()
+        self._hash_scalar_or_container(value, self.case_sensitive, factory, set(), {}, {}, [], h.update)
+        return _finalize_digest(h)
 
     def fingerprint_hex(
         self,
@@ -647,7 +938,21 @@ class Equivalence:
         digest_size: int | None = None,
         hasher: HasherFactory | None = None,
     ) -> str:
-        """Return `fingerprint()` encoded as a lowercase hexadecimal string."""
+        """Return `fingerprint()` encoded as a lowercase hexadecimal string.
+
+        Args:
+            value: Supported value (or custom value projected by `normalizer`).
+            digest_size: BLAKE2b digest length in bytes (`1..64`, default `32`).
+                Mutually exclusive with `hasher`.
+            hasher: Optional zero-argument factory returning a fixed-width `Hasher`.
+
+        Returns:
+            Lowercase hexadecimal digest string.
+
+        Raises:
+            TypeError: Same as `fingerprint()`.
+            ValueError: Same as `fingerprint()`.
+        """
         return self.fingerprint(value, digest_size=digest_size, hasher=hasher).hex()
 
     def _eq_nodes(
@@ -659,43 +964,75 @@ class Equivalence:
         anc_r: set[int],
         eq_memo: dict[tuple[int, int, bool], bool],
         canon_memo: dict[tuple[int, bool], tuple[Any, ...]],
+        keep_alive: list[Any],
+        pre_l: Any = _UNSET,
+        pre_r: Any = _UNSET,
     ) -> bool:
         l_is_c = _is_container(raw_l)
         r_is_c = _is_container(raw_r)
-        if l_is_c and id(raw_l) in anc_l:
+        norm = self.normalizer
+        has_norm = norm is not None
+        l_track = l_is_c or has_norm
+        r_track = r_is_c or has_norm
+        if l_track and id(raw_l) in anc_l:
             raise ValueError('Circular reference detected during equivalence evaluation')
-        if r_is_c and id(raw_r) in anc_r:
+        if r_track and id(raw_r) in anc_r:
             raise ValueError('Circular reference detected during equivalence evaluation')
-        mkey = (id(raw_l), id(raw_r), active_cs)
-        if l_is_c and r_is_c:
-            cached = eq_memo.get(mkey)
+        if l_track and r_track:
+            cached = eq_memo.get((id(raw_l), id(raw_r), active_cs))
             if cached is not None:
                 return cached
-        if l_is_c:
-            anc_l.add(id(raw_l))
-        if r_is_c:
-            anc_r.add(id(raw_r))
-        nl_id: int | None = None
-        nr_id: int | None = None
+
+        if pre_l is not _UNSET:
+            left = pre_l
+        elif norm is not None:
+            left = norm(raw_l)
+        else:
+            left = raw_l
+
+        if pre_r is not _UNSET:
+            right = pre_r
+        elif norm is not None:
+            right = norm(raw_r)
+        else:
+            right = raw_r
+
+        l_added_norm = (left is not raw_l) and _is_container(left)
+        r_added_norm = (right is not raw_r) and _is_container(right)
+        l_pin = l_is_c or l_added_norm
+        r_pin = r_is_c or r_added_norm
+        l_raw_id = id(raw_l) if l_pin else 0
+        r_raw_id = id(raw_r) if r_pin else 0
+        l_norm_id = id(left) if l_added_norm else 0
+        r_norm_id = id(right) if r_added_norm else 0
+        if l_added_norm and l_norm_id in anc_l:
+            raise ValueError('Circular reference detected during equivalence evaluation')
+        if r_added_norm and r_norm_id in anc_r:
+            raise ValueError('Circular reference detected during equivalence evaluation')
+        if l_pin:
+            anc_l.add(l_raw_id)
+        if r_pin:
+            anc_r.add(r_raw_id)
+        if l_added_norm:
+            anc_l.add(l_norm_id)
+        if r_added_norm:
+            anc_r.add(r_norm_id)
         try:
-            left, added_l = self._apply_normalizer(raw_l, anc_l)
-            if added_l:
-                nl_id = id(left)
-            right, added_r = self._apply_normalizer(raw_r, anc_r)
-            if added_r:
-                nr_id = id(right)
-            res = self._eq_dispatch(left, right, active_cs, anc_l, anc_r, eq_memo, canon_memo)
+            res = self._eq_dispatch(left, right, active_cs, anc_l, anc_r, eq_memo, canon_memo, keep_alive)
         finally:
-            if nl_id is not None:
-                anc_l.discard(nl_id)
-            if nr_id is not None:
-                anc_r.discard(nr_id)
-            if l_is_c:
-                anc_l.discard(id(raw_l))
-            if r_is_c:
-                anc_r.discard(id(raw_r))
-        if l_is_c and r_is_c:
-            eq_memo[mkey] = res
+            if l_added_norm:
+                anc_l.discard(l_norm_id)
+            if r_added_norm:
+                anc_r.discard(r_norm_id)
+            if l_pin:
+                anc_l.discard(l_raw_id)
+            if r_pin:
+                anc_r.discard(r_raw_id)
+
+        if l_pin and r_pin:
+            eq_memo[(l_raw_id, r_raw_id, active_cs)] = res
+            keep_alive.append(raw_l)
+            keep_alive.append(raw_r)
         return res
 
     def _eq_numbers(self, left: int | float, right: int | float) -> bool:
@@ -717,22 +1054,23 @@ class Equivalence:
         anc_r: set[int],
         eq_memo: dict[tuple[int, int, bool], bool],
         canon_memo: dict[tuple[int, bool], tuple[Any, ...]],
+        keep_alive: list[Any],
     ) -> bool:
-        if self.strict_container_types and type(left) is not type(right):
+        if self.strict_container_types and type(left) is not type(right) and _type_id(left) != _type_id(right):
             return False
         if self.sequence_mode is SequenceMode.ORDERED:
             return len(left) == len(right) and all(
-                self._eq_nodes(a, b, active_cs, anc_l, anc_r, eq_memo, canon_memo)
+                self._eq_nodes(a, b, active_cs, anc_l, anc_r, eq_memo, canon_memo, keep_alive)
                 for a, b in zip(left, right, strict=True)
             )
         if self.sequence_mode is SequenceMode.MULTISET:
             if len(left) != len(right):
                 return False
-            cl = Counter(self._canon_node(v, active_cs, anc_l, canon_memo) for v in left)
-            cr = Counter(self._canon_node(v, active_cs, anc_r, canon_memo) for v in right)
+            cl = Counter(self._canon_node(v, active_cs, anc_l, canon_memo, keep_alive) for v in left)
+            cr = Counter(self._canon_node(v, active_cs, anc_r, canon_memo, keep_alive) for v in right)
             return cl == cr
-        sl = {self._canon_node(v, active_cs, anc_l, canon_memo) for v in left}
-        sr = {self._canon_node(v, active_cs, anc_r, canon_memo) for v in right}
+        sl = {self._canon_node(v, active_cs, anc_l, canon_memo, keep_alive) for v in left}
+        sr = {self._canon_node(v, active_cs, anc_r, canon_memo, keep_alive) for v in right}
         return sl == sr
 
     def _eq_mappings(
@@ -744,38 +1082,66 @@ class Equivalence:
         anc_r: set[int],
         eq_memo: dict[tuple[int, int, bool], bool],
         canon_memo: dict[tuple[int, bool], tuple[Any, ...]],
+        keep_alive: list[Any],
     ) -> bool:
-        if self.strict_container_types and type(left) is not type(right):
+        if self.strict_container_types and type(left) is not type(right) and _type_id(left) != _type_id(right):
             return False
         if (
-            not self.ordered_mappings
+            type(left) is dict
+            and type(right) is dict
+            and not self.ordered_mappings
             and not self._has_mapping_filter
-            and not self._has_key_norm
-            and all(type(k) is str for k in left)
-            and all(type(k) is str for k in right)
+            and not self._has_str_key_norm
         ):
             if len(left) != len(right):
                 return False
-            for k, lv in left.items():
-                rv = right.get(k, _ABSENT)
-                if rv is _ABSENT or not self._eq_nodes(lv, rv, active_cs, anc_l, anc_r, eq_memo, canon_memo):
-                    return False
-            return True
-        ml = self._prepare_mapping(left, active_cs, anc_l, canon_memo)
-        mr = self._prepare_mapping(right, active_cs, anc_r, canon_memo)
-        if len(ml) != len(mr):
+            if all(type(k) is str for k in left) and all(type(k) is str for k in right):
+                for k, lv in left.items():
+                    rv = right.get(k, _ABSENT)
+                    if rv is _ABSENT or not self._eq_nodes(
+                        lv, rv, active_cs, anc_l, anc_r, eq_memo, canon_memo, keep_alive
+                    ):
+                        return False
+                return True
+        dl = self._prepare_mapping(left, anc_l, canon_memo, keep_alive)
+        dr = self._prepare_mapping(right, anc_r, canon_memo, keep_alive)
+        if len(dl) != len(dr):
             return False
         if self.ordered_mappings:
             return all(
-                kl == kr and self._eq_nodes(vl, vr, active_cs, anc_l, anc_r, eq_memo, canon_memo)
-                for (kl, vl), (kr, vr) in zip(ml, mr, strict=True)
+                kl == kr
+                and self._eq_nodes(
+                    raw_vl,
+                    raw_vr,
+                    active_cs,
+                    anc_l,
+                    anc_r,
+                    eq_memo,
+                    canon_memo,
+                    keep_alive,
+                    pre_l=pre_vl,
+                    pre_r=pre_vr,
+                )
+                for (kl, (raw_vl, pre_vl)), (kr, (raw_vr, pre_vr)) in zip(dl.items(), dr.items(), strict=True)
             )
-        dl, dr = dict(ml), dict(mr)
         if dl.keys() != dr.keys():
             return False
-        return all(
-            self._eq_nodes(vl, dr[k], active_cs, anc_l, anc_r, eq_memo, canon_memo) for k, vl in dl.items()
-        )
+        for k, (raw_vl, pre_vl) in dl.items():
+            raw_vr, pre_vr = dr[k]
+            if not self._eq_nodes(
+                raw_vl,
+                raw_vr,
+                active_cs,
+                anc_l,
+                anc_r,
+                eq_memo,
+                canon_memo,
+                keep_alive,
+                pre_l=pre_vl,
+                pre_r=pre_vr,
+            ):
+                return False
+        return True
 
     def _eq_dispatch_containers(
         self,
@@ -786,35 +1152,36 @@ class Equivalence:
         anc_r: set[int],
         eq_memo: dict[tuple[int, int, bool], bool],
         canon_memo: dict[tuple[int, bool], tuple[Any, ...]],
+        keep_alive: list[Any],
     ) -> bool:
         if isinstance(left, _AtomUnionBase) or isinstance(right, _AtomUnionBase):
             if not (isinstance(left, _AtomUnionBase) and isinstance(right, _AtomUnionBase)):
                 return False
-            sl = {self._canon_node(v, active_cs, anc_l, canon_memo) for v in left}
-            sr = {self._canon_node(v, active_cs, anc_r, canon_memo) for v in right}
+            sl = {self._canon_node(v, active_cs, anc_l, canon_memo, keep_alive) for v in left}
+            sr = {self._canon_node(v, active_cs, anc_r, canon_memo, keep_alive) for v in right}
             return sl == sr
         l_nt, r_nt = _is_namedtuple(left), _is_namedtuple(right)
         if l_nt or r_nt:
             if not (l_nt and r_nt and _type_id(left) == _type_id(right) and len(left) == len(right)):
                 return False
             return all(
-                self._eq_nodes(a, b, active_cs, anc_l, anc_r, eq_memo, canon_memo)
+                self._eq_nodes(a, b, active_cs, anc_l, anc_r, eq_memo, canon_memo, keep_alive)
                 for a, b in zip(left, right, strict=True)
             )
         if isinstance(left, (list, tuple)) or isinstance(right, (list, tuple)):
             if not (isinstance(left, (list, tuple)) and isinstance(right, (list, tuple))):
                 return False
-            return self._eq_sequences(left, right, active_cs, anc_l, anc_r, eq_memo, canon_memo)
+            return self._eq_sequences(left, right, active_cs, anc_l, anc_r, eq_memo, canon_memo, keep_alive)
         if isinstance(left, (set, frozenset)) or isinstance(right, (set, frozenset)):
             if not (isinstance(left, (set, frozenset)) and isinstance(right, (set, frozenset))):
                 return False
-            if self.strict_container_types and type(left) is not type(right):
+            if self.strict_container_types and type(left) is not type(right) and _type_id(left) != _type_id(right):
                 return False
-            sl = {self._canon_node(v, active_cs, anc_l, canon_memo) for v in left}
-            sr = {self._canon_node(v, active_cs, anc_r, canon_memo) for v in right}
+            sl = {self._canon_node(v, active_cs, anc_l, canon_memo, keep_alive) for v in left}
+            sr = {self._canon_node(v, active_cs, anc_r, canon_memo, keep_alive) for v in right}
             return sl == sr
         if isinstance(left, Mapping) and isinstance(right, Mapping):
-            return self._eq_mappings(left, right, active_cs, anc_l, anc_r, eq_memo, canon_memo)
+            return self._eq_mappings(left, right, active_cs, anc_l, anc_r, eq_memo, canon_memo, keep_alive)
         return False
 
     def _eq_dispatch(
@@ -826,6 +1193,7 @@ class Equivalence:
         anc_r: set[int],
         eq_memo: dict[tuple[int, int, bool], bool],
         canon_memo: dict[tuple[int, bool], tuple[Any, ...]],
+        keep_alive: list[Any],
     ) -> bool:
         if not _is_supported_value(left):
             _raise_unsupported(left)
@@ -846,38 +1214,55 @@ class Equivalence:
             return left == right if active_cs else left.casefold() == right.casefold()
         if tl in (bytes, bytearray) or tr in (bytes, bytearray):
             return tl in (bytes, bytearray) and tr in (bytes, bytearray) and bytes(left) == bytes(right)
-        return self._eq_dispatch_containers(left, right, active_cs, anc_l, anc_r, eq_memo, canon_memo)
+        return self._eq_dispatch_containers(left, right, active_cs, anc_l, anc_r, eq_memo, canon_memo, keep_alive)
 
     def _prepare_mapping(
         self,
         mapping: Mapping[Any, Any],
-        active_cs: bool,
         ancestors: set[int],
         canon_memo: dict[tuple[int, bool], tuple[Any, ...]],
-    ) -> list[tuple[tuple[Any, ...], Any]]:
-        seen: set[tuple[Any, ...]] = set()
-        out: list[tuple[tuple[Any, ...], Any]] = []
+        keep_alive: list[Any],
+    ) -> dict[tuple[Any, ...], tuple[Any, Any]]:
+        out: dict[tuple[Any, ...], tuple[Any, Any]] = {}
+        norm = self.normalizer
+        ignore_none = self.ignore_none_values
+        canon_ignore = self._canonical_ignore_keys
+        eff_key_cs = self._effective_key_case_sensitive
         for raw_k, raw_v in mapping.items():
-            ck = self._canon_node(raw_k, self._effective_key_case_sensitive, ancestors, canon_memo)
-            if ck in self._canonical_ignore_keys:
+            ck = self._canon_node(raw_k, eff_key_cs, ancestors, canon_memo, keep_alive)
+            if ck in canon_ignore:
                 continue
-            if self.ignore_none_values:
-                if _is_container(raw_v) and id(raw_v) in ancestors:
-                    raise ValueError('Circular reference detected during equivalence evaluation')
-                norm_v, added = self._apply_normalizer(raw_v, ancestors)
-                if added:
-                    ancestors.discard(id(norm_v))
-                if norm_v is None:
-                    continue
-            if ck in seen:
+            pre_v: Any = _UNSET
+            if ignore_none:
+                if norm is None:
+                    if raw_v is None:
+                        continue
+                else:
+                    if id(raw_v) in ancestors:
+                        raise ValueError('Circular reference detected during equivalence evaluation')
+                    pre_v = norm(raw_v)
+                    if pre_v is None:
+                        continue
+            if ck in out:
                 raise ValueError(f"Duplicate normalized mapping key: {_format_atom(raw_k)}")
-            seen.add(ck)
-            out.append((ck, raw_v))
+            out[ck] = (raw_v, pre_v)
         return out
 
     def equal(self, left: Any, right: Any) -> bool:
-        """Short-circuiting structural equality with 0% collision risk."""
-        return self._eq_nodes(left, right, self.case_sensitive, set(), set(), {}, {})
+        """Short-circuiting structural equality with 0% collision risk.
+
+        Args:
+            left: First value to compare.
+            right: Second value to compare.
+
+        Returns:
+            `True` if `left` and `right` belong to the same equivalence class.
+
+        Raises:
+            TypeError: If an unsupported value type is encountered on either side.
+            ValueError: If a circular reference or duplicate normalized mapping key is found.
+        """
+        return self._eq_nodes(left, right, self.case_sensitive, set(), set(), {}, {}, [])
 
 
 _patch_frozen_slots(Equivalence)

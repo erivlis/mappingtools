@@ -23,7 +23,8 @@ Every method shares the same normalization pipeline followed by encoding/hashing
 
 $$\text{Atom } A \xrightarrow{\ \pi_{\text{spec}}\ \text{(Normalization)}\ } \text{Canonical Form} \xrightarrow{\ H_{\text{alg}}\ \text{(Versioned Streaming TLV)}\ } \text{Fingerprint}$$
 
-All three core checks obey the universal equivalence invariant across supported values:
+All three core checks obey the universal equivalence invariant across supported values (up to cryptographic collision
+resistance for `fingerprint()`):
 
 $$\text{eq.equal}(a, b) \iff \text{eq.canonicalize}(a) == \text{eq.canonicalize}(b) \iff \text{eq.fingerprint}(a) == \text{eq.fingerprint}(b)$$
 
@@ -38,17 +39,40 @@ Hardwired invariants guarantee every `Equivalence` instance is reflexive, symmet
 
 - `Equivalence.STRICT` (`Equivalence()`): strict numeric and container types (`1 != 1.0`, `[1, 2] != (1, 2)`,
   `dict != OrderedDict`), unordered mappings, ordered sequences, case-sensitive. Unlike baseline `Resolver.STRICT`
-  (which uses Python `==`), `Equivalence.STRICT` treats `NaN == NaN` and `-0.0 == +0.0`.
+  (which uses Python `type(a) is type(b) and a == b`), `Equivalence.STRICT` treats `NaN == NaN`, enforces recursive
+  type strictness inside nested containers (`{'a': True}` vs. `{'a': 1}`), and fails closed with `TypeError` on
+  unsupported types (both treat `-0.0 == +0.0`).
 - `Equivalence.JSON` (`Equivalence(strict_numeric_types=False, strict_container_types=False)`): models JSON *value*
   equivalence (`1 == 1.0`, `list == tuple`, `dict == OrderedDict`) while keeping `bool` distinct from `int`/`float`.
 - Use `eq.replace(**changes)` to derive variants from `STRICT` or `JSON`.
 - `float_precision` uses transitive IEEE-754 banker's rounding (`round(v, precision)`) rather than non-transitive
   `math.isclose`, so values can be consistently hashed and canonicalized.
 
+### Configuration Options & Supported Types
+
+| Option | Default | Effect |
+| :--- | :--- | :--- |
+| `sequence_mode` | `SequenceMode.ORDERED` | `ORDERED` (order & duplicates), `MULTISET` (ignore order, keep duplicates), or `SET` (ignore order & duplicates). Applies to `list` and plain `tuple`. |
+| `ordered_mappings` | `False` | When `True`, mapping entry order participates in equality and digests. |
+| `case_sensitive` | `True` | When `False`, `str` values are normalized via `str.casefold()`. |
+| `key_case_sensitive` | `None` | Override for mapping keys; `None` inherits `case_sensitive`. |
+| `ignore_keys` | `()` | Non-`str`/`bytes` iterable of mapping keys to ignore, normalized in key context without Python `bool`/`int` conflation. |
+| `ignore_none_values` | `False` | Drop mapping entries whose post-`normalizer` value is `None` (`list` elements are unaffected). |
+| `strict_numeric_types` | `True` | When `False`, finite integral `float` values unify with equal `int` values (never `bool`). |
+| `strict_container_types` | `True` | When `False`, container kinds ignore subclass/concrete type (`list == tuple`, `dict == OrderedDict`). |
+| `float_precision` | `None` | Non-negative `int` decimal precision using `round(v, precision)`. |
+| `normalizer` | `None` | Pure, deterministic, non-mutating callable invoked at most once per visited node on entry. |
+
+**Supported built-in types (fail-closed):** `None`, `bool`, `int`, `float`, `str`, `bytes`, `bytearray`, `MISSING`,
+any `Mapping`, `list`, `tuple`, `NamedTuple` (always preserves field order and type id), `set`, `frozenset`, and
+`AtomUnion`. Any other type (for example `Decimal`, `Enum`, `datetime`, or custom objects) raises `TypeError` across
+all methods unless projected into supported types via `normalizer=`.
+
 ## Custom Hasher Factories
 
 By default, `fingerprint()` uses `hashlib.blake2b(digest_size=32, person=b'mt.eq.v1')` with wire version
-`FORMAT_VERSION = 1`. Pass any zero-argument `HasherFactory` directly with no wrapper lambda:
+`FORMAT_VERSION = 1`. Pass `digest_size` (`1..64`) for shorter/longer BLAKE2b digests, or pass any zero-argument
+fixed-width `HasherFactory` directly via `hasher=` (mutually exclusive with `digest_size=`):
 
 ```python
 import hashlib
@@ -56,9 +80,15 @@ from functools import partial
 from mappingtools.equivalence import Equivalence
 
 eq = Equivalence.JSON
+blake128 = eq.fingerprint({'a': 1}, digest_size=16)
 sha256_hex = eq.fingerprint_hex({'a': 1, 'b': 2.0}, hasher=hashlib.sha256)
-blake128 = eq.fingerprint({'a': 1}, hasher=partial(hashlib.blake2b, digest_size=16))
+custom_blake = eq.fingerprint({'a': 1}, hasher=partial(hashlib.blake2b, digest_size=16, person=b'my.app.1'))
 ```
+
+!!! note "Custom `hasher=` Domain Separation"
+    Passing `hasher=` omits the default `person=b'mt.eq.v1'` personalization (so `partial(hashlib.blake2b, digest_size=16)`
+    produces a different digest than `digest_size=16`). Custom factories must return fixed-width `bytes` digests and own
+    their own format/version namespacing.
 
 ## Integrating with `combine()`
 
@@ -85,7 +115,7 @@ merged, metrics = combine(
 # merged == {'tags': ['OPS', 'admin']}
 # metrics['AUDIT'] == {'tags': 'clean'}
 # metrics['CONFLICT_COUNT'] == {'tags': 0}
-# metrics['PROVENANCE'] == {'tags': 1}
+# metrics['PROVENANCE'] == {'tags': 1}  # identity-first: tree2's exact object won
 
 # 2. Union collects distinct WHOLE conflicting atoms (NOT element-wise list union)
 unioned = combine(

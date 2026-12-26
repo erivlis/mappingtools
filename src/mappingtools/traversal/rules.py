@@ -5,7 +5,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, ClassVar, Final, Protocol, TypeVar, cast
 
-from mappingtools.traversal.context import PathContext, _patch_frozen_slots
+from mappingtools._compat import _patch_frozen_slots
+from mappingtools.traversal.context import PathContext
 from mappingtools.traversal.modes import _require_class_type
 from mappingtools.typing import MISSING, CombineContainer
 

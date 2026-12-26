@@ -1,12 +1,22 @@
+"""Conflict-resolution strategies and decision-tree metric evaluators for `combine()`."""
+
+import math
 import operator
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
+from types import MappingProxyType
 from typing import Any, Literal, Protocol, cast
 
-from mappingtools.equivalence import Equivalence, _AtomUnionBase, _format_atom, _validate_eq, _validate_keep
-from mappingtools.traversal.context import _patch_frozen_slots
+from mappingtools._compat import _patch_frozen_slots
+from mappingtools.equivalence import (
+    Equivalence,
+    _AtomUnionBase,
+    _format_atom,
+    _is_container,
+    _UnsupportedTypeError,
+)
 from mappingtools.typing import MISSING, Combine, T, Tree
 
 __all__ = [
@@ -37,9 +47,28 @@ except ImportError:  # pragma: no cover
 
 # region Resolvers
 
+def _validate_eq(eq: Any) -> Equivalence:
+    if not isinstance(eq, Equivalence):
+        raise TypeError(f"Expected Equivalence instance, got {type(eq).__name__}")
+    return eq
+
+
+def _validate_keep(keep: Any) -> Literal['first', 'last']:
+    if keep not in ('first', 'last'):
+        raise ValueError(f"keep must be 'first' or 'last', got {_format_atom(keep)}")
+    return keep
+
+
 def _is_same_value(first: Any, second: Any) -> bool:
     """Compare two values with exact type matching (prevents True == 1 and int/float conflation)."""
     return type(first) is type(second) and first == second
+
+
+def _is_same_scalar(first: Any, second: Any) -> bool:
+    """Compare two scalars deterministically, treating two `NaN` floats as equal."""
+    if _is_same_value(first, second):
+        return True
+    return type(first) is float and type(second) is float and math.isnan(first) and math.isnan(second)
 
 
 def _all_resolver(first: Any, last: Any) -> Any:
@@ -130,18 +159,73 @@ def _void_resolver(_: Any, __: Any) -> Any:
     return MISSING
 
 
+def _reconstruct_atom_union(items: tuple[Any, ...], eq: Equivalence) -> 'AtomUnion':
+    return AtomUnion(items, eq=eq)
+
+
+def _strict_atom_keys(union: 'AtomUnion') -> Counter[tuple[Any, ...]]:
+    """Build strict multiset comparison keys without failing on projected or filtered atoms."""
+    strict = Equivalence.STRICT
+    strict_proj: Equivalence | None = None
+    proj_prefix: tuple[Any, ...] | None = None
+    counts: Counter[tuple[Any, ...]] = Counter()
+    for value in union._entries.values():
+        try:
+            key = strict.canonicalize(value)
+        except (_UnsupportedTypeError, ValueError):
+            if strict_proj is None or proj_prefix is None:
+                eq = union._eq
+                norm = eq.normalizer
+                try:
+                    hash(norm)
+                except TypeError:
+                    norm_token: Any = id(norm)
+                else:
+                    norm_token = norm
+                strict_proj = Equivalence(
+                    normalizer=norm,
+                    ignore_keys=eq.ignore_keys,
+                    key_case_sensitive=eq._effective_key_case_sensitive,
+                    ignore_none_values=eq.ignore_none_values,
+                )
+                proj_prefix = ('projected', norm_token, eq._canonical_ignore_keys)
+            key = (*proj_prefix, strict_proj.canonicalize(value))
+        counts[key] += 1
+    return counts
+
+
 class AtomUnion(_AtomUnionBase):
-    """Immutable-interface, slotted union of distinct equivalence classes (not a tuple)."""
+    """Frozen, slotted union of distinct equivalence classes (not a `tuple`).
+
+    Stores live references to representative atoms inside a read-only mapping
+    proxy (shallow immutability: mutating a contained mutable atom retroactively
+    breaks uniqueness invariants). Instances are unhashable (`__hash__ = None`).
+
+    - **Membership (`in`):** equivalence-aware under the union's `Equivalence`
+      in $O(1)$ time; returns `False` for unsupported value types while still
+      propagating genuine `TypeError` bugs from a user `normalizer`.
+    - **Equality (`==`):** order-insensitive strict multiset comparison of the
+      stored representative atoms via `Equivalence.STRICT` (ignoring the union's
+      own `Equivalence` unless an atom requires its `normalizer` or
+      `ignore_keys` context), returning `NotImplemented` for non-`AtomUnion`.
+    - **Tree traversal:** kept atomic by `operators.combine()` (and `Resolver.ALL`),
+      while `Collection` iteration allows JSON-export transformers such as
+      `simplify()` and `strictify()` to expand elements into lists.
+    """
 
     __slots__ = ('_entries', '_eq')
     __hash__ = None  # type: ignore[assignment]
 
     def __init__(self, items: Iterable[Any] = (), *, eq: Equivalence | None = None) -> None:
-        """Initialize an AtomUnion deduplicating `items` under `eq`.
+        """Initialize an `AtomUnion`, keeping the first representative per equivalence class.
 
         Args:
             items: Iterable of atoms to store as distinct equivalence classes.
-            eq: Optional Equivalence specification (defaults to `Equivalence.STRICT`).
+            eq: Optional `Equivalence` specification (defaults to `Equivalence.STRICT`).
+
+        Raises:
+            TypeError: If `eq` is not an `Equivalence` or an item has an unsupported type.
+            ValueError: If an item contains a circular reference or duplicate normalized key.
         """
         resolved_eq = Equivalence.STRICT if eq is None else _validate_eq(eq)
         entries: dict[tuple[Any, ...], Any] = {}
@@ -149,15 +233,29 @@ class AtomUnion(_AtomUnionBase):
             key = resolved_eq.canonicalize(item)
             if key not in entries:
                 entries[key] = item
-        self._entries = entries
-        self._eq = resolved_eq
+        object.__setattr__(self, '_entries', MappingProxyType(entries))
+        object.__setattr__(self, '_eq', resolved_eq)
 
     @classmethod
     def _from_entries(cls, entries: dict[tuple[Any, ...], Any], eq: Equivalence) -> 'AtomUnion':
         instance = cls.__new__(cls)
-        instance._entries = entries
-        instance._eq = eq
+        object.__setattr__(instance, '_entries', MappingProxyType(entries))
+        object.__setattr__(instance, '_eq', eq)
         return instance
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        """Reject attribute mutation on immutable `AtomUnion` instances."""
+        raise AttributeError(f"cannot modify attribute {name!r} of immutable AtomUnion")
+
+    def __delattr__(self, name: str) -> None:
+        """Reject attribute deletion on immutable `AtomUnion` instances."""
+        raise AttributeError(f"cannot delete attribute {name!r} of immutable AtomUnion")
+
+    def __reduce__(
+        self,
+    ) -> tuple[Callable[[tuple[Any, ...], Equivalence], 'AtomUnion'], tuple[tuple[Any, ...], Equivalence]]:
+        """Support pickling by reconstructing from representative atoms and `Equivalence`."""
+        return (_reconstruct_atom_union, (tuple(self._entries.values()), self._eq))
 
     def __iter__(self) -> Iterator[Any]:
         """Yield representative atoms in insertion order."""
@@ -168,23 +266,37 @@ class AtomUnion(_AtomUnionBase):
         return len(self._entries)
 
     def __contains__(self, item: object) -> bool:
-        """Check membership in O(1) using the union's Equivalence relation."""
-        return self._eq.canonicalize(item) in self._entries
+        """Check membership in $O(1)$ using the union's `Equivalence` relation."""
+        try:
+            key = self._eq.canonicalize(item)
+        except _UnsupportedTypeError:
+            return False
+        return key in self._entries
 
     def __eq__(self, other: object) -> bool:
-        """Compare two AtomUnions by order-insensitive strict multiset equality."""
+        """Compare two `AtomUnion` instances by order-insensitive strict multiset equality."""
+        if self is other:
+            return True
         if type(other) is not AtomUnion:
             return NotImplemented
         if len(self._entries) != len(other._entries):
             return False
         strict = Equivalence.STRICT
-        return Counter(strict.canonicalize(v) for v in self._entries.values()) == Counter(
-            strict.canonicalize(v) for v in other._entries.values()
-        )
+        if self._eq == strict and other._eq == strict:
+            return self._entries.keys() == other._entries.keys()
+        return _strict_atom_keys(self) == _strict_atom_keys(other)
 
     def __repr__(self) -> str:
         """Return a bounded representation of the representative atoms."""
         return f"AtomUnion({_format_atom(tuple(self._entries.values()))})"
+
+
+class _UnionCombine(Protocol):
+    """Callable matching `Combine` with named `first`/`last` parameters and `AtomUnion` return."""
+
+    def __call__(self, first: Any, last: Any) -> AtomUnion:
+        """Combine two atoms into an `AtomUnion`."""
+        ...
 
 
 def _strict_with_eq(eq: Equivalence, *, keep: Literal['first', 'last'] = 'first') -> Combine[Any]:
@@ -203,19 +315,23 @@ def _union_with_eq(
     eq: Equivalence,
     *,
     keep: Literal['first', 'last'] = 'first',
-) -> Callable[[Any, Any], AtomUnion]:
+) -> _UnionCombine:
     _validate_eq(eq)
     _validate_keep(keep)
 
     def resolve(first: Any, last: Any) -> AtomUnion:
-        if isinstance(first, AtomUnion) and first._eq == eq:
+        if isinstance(first, AtomUnion) and (first._eq is eq or first._eq == eq):
             merged = dict(first._entries)
         elif isinstance(first, AtomUnion):
-            merged = {eq.canonicalize(v): v for v in first}
+            merged = {}
+            for v in first:
+                key = eq.canonicalize(v)
+                if key not in merged or keep == 'last':
+                    merged[key] = v
         else:
             merged = {eq.canonicalize(first): first}
 
-        if isinstance(last, AtomUnion) and last._eq == eq:
+        if isinstance(last, AtomUnion) and (last._eq is eq or last._eq == eq):
             last_items: Iterable[tuple[tuple[Any, ...], Any]] = last._entries.items()
         elif isinstance(last, AtomUnion):
             last_items = ((eq.canonicalize(v), v) for v in last)
@@ -231,8 +347,10 @@ def _union_with_eq(
 
 
 class DecisionMetricOperator(Protocol):
+    """Protocol for decision-metric callables invoked at each `combine()` resolution boundary."""
 
     def __call__(self, t1: Any, t2: Any, resolved: Any) -> Any:
+        """Compute a metric value from the two input atoms (`t1`, `t2`) and their `resolved` outcome."""
         ...
 
 
@@ -260,7 +378,7 @@ def _make_eq_metric_op(metric_name: str, eq: Equivalence) -> DecisionMetricOpera
             return 0 if eq.equal(resolved, t1) else 1
         return op
     if metric_name == 'CONFLICT_COUNT':
-        def op(t1: Any, t2: Any, _resolved: Any) -> int:
+        def op(t1: Any, t2: Any, resolved: Any) -> int:
             if t1 is MISSING or t2 is MISSING:
                 return 0
             return 0 if eq.equal(t1, t2) else 1
@@ -271,13 +389,18 @@ def _make_eq_metric_op(metric_name: str, eq: Equivalence) -> DecisionMetricOpera
                 return 1
             if t2 is MISSING:
                 return 0
-            if resolved is t1:
+            eq_t1 = eq.equal(resolved, t1)
+            eq_t2 = eq.equal(resolved, t2)
+            if eq_t1 and eq_t2:
+                if _is_container(resolved) or not _is_same_scalar(t1, t2):
+                    if resolved is t1:
+                        return 0
+                    if resolved is t2:
+                        return 1
                 return 0
-            if resolved is t2:
-                return 1
-            if eq.equal(resolved, t1):
+            if eq_t1:
                 return 0
-            if eq.equal(resolved, t2):
+            if eq_t2:
                 return 1
             return None
         return op
@@ -286,10 +409,43 @@ def _make_eq_metric_op(metric_name: str, eq: Equivalence) -> DecisionMetricOpera
 
 @dataclass(frozen=True, slots=True)
 class BoundDecisionMetric:
-    """DecisionMetric bound to an Equivalence relation, preserving name and `.of()` parity."""
+    """`DecisionMetric` bound to an `Equivalence` relation, preserving name, equality, pickling, and `.of()`.
+
+    Supports value equality and hashing based on `(metric, eq, name)`.
+    """
+
+    metric: 'DecisionMetric'
+    """Underlying `DecisionMetric` enum member."""
+
+    eq: Equivalence
+    """`Equivalence` specification evaluated at resolution boundaries."""
 
     name: str
-    operator: DecisionMetricOperator
+    """Metric key name exposed via `.__name__` for `operators.combine()`."""
+
+    operator: DecisionMetricOperator = field(init=False, repr=False, compare=False)
+    """Compiled equivalence-aware metric callable invoked by `__call__()` and `.of()`."""
+
+    def __post_init__(self) -> None:
+        """Validate constructor arguments and compile the bound metric operator."""
+        if not isinstance(self.metric, DecisionMetric):
+            raise TypeError(f"metric must be DecisionMetric, got {type(self.metric).__name__}")
+        _validate_eq(self.eq)
+        if not isinstance(self.name, str):
+            raise TypeError(f"name must be str, got {type(self.name).__name__}")
+        if not self.name:
+            raise ValueError('name must be a non-empty str.')
+        object.__setattr__(self, 'operator', _make_eq_metric_op(self.metric.name, self.eq))
+
+    def __repr__(self) -> str:
+        """Return a readable representation without leaking internal closure addresses."""
+        if self.name == self.metric.name:
+            return f"BoundDecisionMetric({self.metric.name}, eq={self.eq!r})"
+        return f"BoundDecisionMetric({self.metric.name}, eq={self.eq!r}, name={self.name!r})"
+
+    def __reduce__(self) -> tuple[type['BoundDecisionMetric'], tuple['DecisionMetric', Equivalence, str]]:
+        """Support pickling by reconstructing from `(metric, eq, name)`."""
+        return (BoundDecisionMetric, (self.metric, self.eq, self.name))
 
     @property
     def __name__(self) -> str:
@@ -309,9 +465,8 @@ _patch_frozen_slots(BoundDecisionMetric)
 
 
 class Resolver(Enum):
-    """
-    Defines a strategy for resolving a conflict between two scalar values during a merge.
-    """
+    """Defines strategies for resolving conflicts between scalar or stopped composite atoms during `combine()`."""
+
     ALL = member(_all_resolver)
     """Combine both values into a flat tuple."""
 
@@ -358,12 +513,18 @@ class Resolver(Enum):
     def strict(cls, eq: Equivalence, *, keep: Literal['first', 'last'] = 'first') -> Combine[Any]:
         """Return a resolver accepting conflicts equivalent under `eq`, else raising `ValueError`.
 
+        Returns a live reference to the winning operand (`first` or `last`).
+
         Args:
-            eq: Equivalence specification used to compare conflicting atoms.
+            eq: `Equivalence` specification used to compare conflicting atoms.
             keep: Which representative to return when equivalent (`'first'` or `'last'`).
 
         Returns:
             A binary conflict resolver callable.
+
+        Raises:
+            TypeError: If `eq` is not an `Equivalence` instance.
+            ValueError: If `keep` is not `'first'` or `'last'`.
         """
         return _strict_with_eq(eq, keep=keep)
 
@@ -373,15 +534,24 @@ class Resolver(Enum):
         eq: Equivalence,
         *,
         keep: Literal['first', 'last'] = 'first',
-    ) -> Callable[[Any, Any], AtomUnion]:
+    ) -> _UnionCombine:
         """Return a resolver collecting distinct whole conflicting atoms into an `AtomUnion`.
 
+        Existing `AtomUnion` operands are unpacked/flattened across `reduce()` folds
+        (reusing internal entries in $O(1)$ per class when `operand._eq == eq`).
+        When two operands belong to the same equivalence class, `keep='first'`
+        preserves the earlier representative while `keep='last'` replaces it.
+
         Args:
-            eq: Equivalence specification defining equivalence classes.
-            keep: Representative selection policy when two atoms belong to the same class.
+            eq: `Equivalence` specification defining equivalence classes.
+            keep: Representative selection policy (`'first'` or `'last'`).
 
         Returns:
             A binary conflict resolver returning an `AtomUnion`.
+
+        Raises:
+            TypeError: If `eq` is not an `Equivalence` instance.
+            ValueError: If `keep` is not `'first'` or `'last'`.
         """
         return _union_with_eq(eq, keep=keep)
 
@@ -450,6 +620,7 @@ def _conflict_count_metric(t1: Any, t2: Any, resolved: Any) -> int:
     if t1 is MISSING or t2 is MISSING:
         return 0
     return 0 if _is_same_value(t1, t2) else 1
+
 
 def _change_count_metric(t1: Any, t2: Any, resolved: Any) -> int:
     """Count the number of changes at decision boundaries in the tree."""
@@ -528,18 +699,32 @@ class DecisionMetric(Enum):
     def with_equivalence(self, eq: Equivalence, *, name: str | None = None) -> BoundDecisionMetric:
         """Bind this metric to an `Equivalence` specification.
 
+        Bound metrics preserve baseline semantics with `eq.equal()` replacing Python `==`:
+
+        - `AUDIT`: formats conflicts with bounded `reprlib` formatting.
+        - `CHANGELOG` / `CHANGE_COUNT`: return `'unchanged'` / `0` when `t2 is MISSING`.
+        - `CONFLICT_COUNT`: returns `0` when either side is `MISSING` or `eq.equal(t1, t2)`.
+        - `PROVENANCE`: uses identity-first tie-breaking (`is`) only for containers or
+          non-identical scalar pairs (avoiding CPython scalar-interning bias).
+
         Args:
-            eq: Equivalence specification used at conflict and change boundaries.
+            eq: `Equivalence` specification used at conflict and change boundaries.
             name: Optional metric key name (defaults to this enum member's name).
 
         Returns:
-            A frozen `BoundDecisionMetric` callable preserving `.name` and `.of()`.
+            A frozen `BoundDecisionMetric` callable preserving `.name`, equality, pickling, and `.of()`.
+
+        Raises:
+            TypeError: If `eq` is not an `Equivalence` or `name` is neither `str` nor `None`.
+            ValueError: If `name` is an empty string.
         """
         _validate_eq(eq)
+        if name is not None and not isinstance(name, str):
+            raise TypeError(f"name must be str or None, got {type(name).__name__}")
         resolved_name = self.name if name is None else name
-        if not isinstance(resolved_name, str) or not resolved_name:
+        if not resolved_name:
             raise ValueError('name must be a non-empty str.')
-        return BoundDecisionMetric(resolved_name, _make_eq_metric_op(self.name, eq))
+        return BoundDecisionMetric(self, eq, resolved_name)
 
     @classmethod
     def nullify(cls, combined_tree: Tree[T]) -> Tree[Any]:
