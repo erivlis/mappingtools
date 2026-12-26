@@ -2,6 +2,7 @@ import hashlib
 import math
 import time
 from collections import OrderedDict, defaultdict
+from dataclasses import FrozenInstanceError
 from decimal import Decimal
 from enum import IntEnum, StrEnum
 from typing import NamedTuple
@@ -174,6 +175,10 @@ def test_equivalence_kw_only_replace_hashable_and_validation():
     assert eq.case_sensitive is False
     assert eq.strict_numeric_types is False
     assert isinstance(hash(eq), int)
+    with pytest.raises(FrozenInstanceError):
+        Equivalence.STRICT.extra = 1  # type: ignore[attr-defined]
+    with pytest.raises(FrozenInstanceError):
+        del Equivalence.STRICT.extra  # type: ignore[attr-defined]
 
     with pytest.raises(TypeError):
         Equivalence(SequenceMode.SET)  # type: ignore[misc]

@@ -1,3 +1,4 @@
+from dataclasses import FrozenInstanceError
 from functools import reduce
 
 import pytest
@@ -145,6 +146,10 @@ def test_bound_decision_metric_custom_name_of_and_validation():
 
     # Assert
     assert m_ci.__name__ == 'CI_CONFLICTS'
+    with pytest.raises(FrozenInstanceError):
+        m_ci.extra = 1  # type: ignore[attr-defined]
+    with pytest.raises(FrozenInstanceError):
+        del m_ci.extra  # type: ignore[attr-defined]
     assert metrics['CI_CONFLICTS'] == {'name': 0}
     assert metrics['STRICT_CONFLICTS'] == {'name': 1}
     assert of_tree == {'a': 0, 'b': MISSING}

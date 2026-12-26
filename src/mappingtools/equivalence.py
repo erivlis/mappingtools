@@ -11,6 +11,7 @@ from dataclasses import replace as dc_replace
 from enum import Enum
 from typing import Any, ClassVar, Final, Literal, Protocol, TypeAlias
 
+from mappingtools.traversal.context import _patch_frozen_slots
 from mappingtools.typing import MISSING
 
 __all__ = [
@@ -879,5 +880,6 @@ class Equivalence:
         return self._eq_nodes(left, right, self.case_sensitive, set(), set(), {}, {})
 
 
+_patch_frozen_slots(Equivalence)
 Equivalence.STRICT = Equivalence()
 Equivalence.JSON = Equivalence(strict_numeric_types=False, strict_container_types=False)
