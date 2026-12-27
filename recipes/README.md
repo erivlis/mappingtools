@@ -80,4 +80,8 @@ In accordance with **The Council Framework** (Symmetry, Clarity, Functional Prim
   Use `TraversalModeRegistry` with `strictify` to sanitize nested class instances across multiple tree locations, then apply `merge`-based metadata enrichment (`trace_id`, `updated_at`, `updated_by`) to every `metadata` node.
 * [32. Decision Metrics](recipe_32_decision_metrics.py):
   Use `combine_with_metrics` with standard decision metric strategies (`DecisionMetric.PROVENANCE`, `DecisionMetric.AUDIT`, `DecisionMetric.CHANGELOG`) or a custom callable to deeply combine two trees while extracting metadata metrics in a single recursive pass.
+* [33. Controlled Descent with combine()](recipe_33_controlled_descent_combine.py):
+  Combine `StopRule.MAPPINGS_ONLY`, `StopRule.has_keys()`, and `StopRule.diff_key()` with `combine()` and `DecisionMetric` to keep lists, value objects, and discriminated unions atomic during deep merges.
+* [34. Structural Equivalence & Fingerprinting](recipe_34_structural_equivalence.py):
+  Configure `Equivalence` (including `SequenceMode.SET`, `ignore_keys`, `ignore_none_values`, and `normalizer=`) for content-addressed cache keys, `Resolver.strict(eq)` / `Resolver.union(eq)`, and equivalence-bound `DecisionMetric`s.
 

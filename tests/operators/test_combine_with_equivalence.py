@@ -70,7 +70,10 @@ def test_atom_union_contract_immutability_pickle_and_commutativity():
     with pytest.raises(TypeError, match='unhashable'):
         hash(u1)  # type: ignore[arg-type]
 
-    # Frozen slots and read-only _entries proxy
+    # Frozen slots, read-only .eq property, and read-only _entries proxy
+    assert u1.eq == eq
+    with pytest.raises(AttributeError):
+        u1.eq = Equivalence.JSON  # type: ignore[misc]
     with pytest.raises(AttributeError):
         u1._eq = Equivalence.JSON  # type: ignore[misc]
     with pytest.raises(AttributeError):

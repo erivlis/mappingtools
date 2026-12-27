@@ -96,6 +96,8 @@ Built for developers who need more than just standard dictionaries.
 | **Key Remapping**              | Use `rename()` or `rekey()` to transform dictionary keys using functions or maps.                               |
 | **Multi-Dimensional Counting** | Use `CategoryCollector` to aggregate data into multiple buckets simultaneously (e.g., by type AND by status).   |
 | **Safe Deep Modification**     | Use `Lens` to immutably update nested values without cloning the entire structure manually.                     |
+| **Schema-Aware Deep Merging**  | Use `combine(..., stop_when=StopRule...)` with `DecisionMetric` to keep lists, value objects, and discriminated unions atomic while tracking conflicts and provenance. |
+| **Semantic Equality & Fingerprinting** | Use `Equivalence` for order-independent comparison, exact canonical keys, and deterministic versioned BLAKE2b digests (`fingerprint_hex()`). |
 
 ## Documentation
 

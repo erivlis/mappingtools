@@ -28,6 +28,12 @@ Some of the most common resolvers from the `Resolver` enum include:
 * `Resolver.PREFER_LAST`: Returns the last truthy value, otherwise the first value.
 * `Resolver.ALL`: Combines both values into a tuple.
 * `Resolver.FAIL`: Raises a `ValueError` on any conflict.
+* `Resolver.STRICT`: Returns the value if both match exactly (`type(a) is type(b) and a == b`), else raises `ValueError`.
+* `Resolver.UNION`: Combines hashable values into a flat `frozenset` (use `Resolver.union(eq)` for composite atoms).
+* `Resolver.MARK`: Defers the conflict as `{'__conflict__': (first, last)}`.
+* `Resolver.VOID`: Returns `MISSING`, dropping the conflicting key from the combined dict.
+* `Resolver.strict(eq)` / `Resolver.union(eq)`: Equivalence-aware factories supporting composite `dict`/`list` atoms —
+  see [Equivalence & Fingerprinting](equivalence.md).
 
 If you just need the standard "last-wins" behavior, you can use the simpler `merge` operator, which is essentially
 `combine(tree1, tree2, op=Resolver.LAST)`, barring the difference in handling list vs. scalars conflicts.
@@ -91,6 +97,24 @@ Start with the simplest tier that matches your domain:
 from_depth(0) -> stops at root (merges nothing)
 from_depth(1) -> merges root keys; stops at 'user' (= StopRule.SHALLOW)
 from_depth(2) -> merges root and 'user'; stops at 'profile'
+```
+
+For quick list-atomic merges or custom domain predicates, use `StopRule.MAPPINGS_ONLY` or wrap a callable with
+`StopRule(fn)` (see also [Recipe #33](../recipes.md)):
+
+```python
+from mappingtools.operators import combine
+from mappingtools.resolvers import Resolver
+from mappingtools.traversal import StopRule
+
+# Keep all lists atomic while recursively merging dicts
+merged = combine({'tags': ['a', 'b'], 'cfg': {'x': 1}}, {'tags': ['c'], 'cfg': {'y': 2}}, stop_when=StopRule.MAPPINGS_ONLY)
+# merged == {'tags': ['c'], 'cfg': {'x': 1, 'y': 2}}
+
+# Custom predicate: halt whenever a dict carries a truthy 'replace' marker
+custom_rule = StopRule(lambda t1, t2, ctx: isinstance(t2, dict) and bool(t2.get('replace')))
+patched = combine({'meta': {'a': 1, 'b': 2}}, {'meta': {'replace': True, 'a': 9}}, op=Resolver.LAST, stop_when=custom_rule)
+# patched == {'meta': {'replace': True, 'a': 9}}
 ```
 
 !!! Example "Halting descent for value objects and discriminated unions"
@@ -195,7 +219,7 @@ merged, metrics = combine(
 
 Built-in metric strategies include:
 
-* `DecisionMetric.AUDIT`: Produces conflict log descriptions (e.g., `"conflict: 10 vs 20 -> 20"` or `"clean"`).
+* `DecisionMetric.AUDIT`: Produces conflict log descriptions (e.g., ``"conflict: `10` vs `20` -> `20`"`` or `"clean"`).
 * `DecisionMetric.CHANGELOG`: Tracks mutation status relative to `tree1` (`"added"`, `"updated"`, `"unchanged"`).
 * `DecisionMetric.CHANGE_COUNT`: Counts the number of value modifications or additions relative to `tree1` (`1` if
   added/updated, `0` if unchanged).
@@ -230,7 +254,7 @@ Built-in metric strategies include:
     # output: {'a': None, 'b': {'c': None, 'e': 1}, 'd': [None, 0]}
     
     print(metrics["AUDIT"])
-    # output: {'a': 'conflict: 10 vs 20 -> 30', 'b': {'c': 'conflict: 100 vs 200 -> 300', 'e': 'clean'}, 'd': ['conflict: 1 vs 3 -> 4', 'clean']}
+    # output: {'a': 'conflict: `10` vs `20` -> `30`', 'b': {'c': 'conflict: `100` vs `200` -> `300`', 'e': 'clean'}, 'd': ['conflict: `1` vs `3` -> `4`', 'clean']}
     
     print(metrics["CHANGELOG"])
     # output: {'a': 'updated', 'b': {'c': 'updated', 'e': 'added'}, 'd': ['updated', 'unchanged']}

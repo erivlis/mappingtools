@@ -180,7 +180,8 @@ class AtomUnion(_AtomUnionBase):
 
     Stores live references to representative atoms inside a read-only mapping
     proxy (shallow immutability: mutating a contained mutable atom retroactively
-    breaks uniqueness invariants). Instances are unhashable (`__hash__ = None`).
+    breaks uniqueness invariants). Instances are unhashable (`__hash__ = None`)
+    and expose the governing `Equivalence` via the read-only `.eq` property.
 
     - **Membership (`in`):** equivalence-aware under the union's `Equivalence`
       in $O(1)$ time; returns `False` for unsupported value types while still
@@ -223,6 +224,11 @@ class AtomUnion(_AtomUnionBase):
         object.__setattr__(instance, '_entries', MappingProxyType(entries))
         object.__setattr__(instance, '_eq', eq)
         return instance
+
+    @property
+    def eq(self) -> Equivalence:
+        """Return the `Equivalence` specification governing membership and deduplication."""
+        return self._eq
 
     def __setattr__(self, name: str, value: Any) -> None:
         """Reject attribute mutation on immutable `AtomUnion` instances."""

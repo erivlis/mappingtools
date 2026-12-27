@@ -68,6 +68,70 @@ any `Mapping`, `list`, `tuple`, `NamedTuple` (always preserves field order and t
 `AtomUnion`. Any other type (for example `Decimal`, `Enum`, `datetime`, or custom objects) raises `TypeError` across
 all methods unless projected into supported types via `normalizer=`.
 
+## Standalone Comparison, Canonical Keys & Filtering
+
+Derive domain-specific specs with `replace()` to compare payloads directly, deduplicate unhashable dicts in a `set`,
+or generate deterministic cache keys:
+
+```python
+from mappingtools.equivalence import Equivalence, SequenceMode
+
+payload_eq = Equivalence.JSON.replace(
+    sequence_mode=SequenceMode.SET,
+    ignore_keys=['request_id'],
+    ignore_none_values=True,
+    float_precision=2,
+)
+
+a = {'request_id': 'r1', 'score': 1.001, 'note': None, 'tags': ['ops', 'admin', 'ops']}
+b = {'request_id': 'r2', 'score': 1.004, 'tags': ['admin', 'ops']}
+
+assert payload_eq.equal(a, b) is True
+assert payload_eq.canonicalize(a) == payload_eq.canonicalize(b)
+assert payload_eq.fingerprint_hex(a) == payload_eq.fingerprint_hex(b)
+
+# Deduplicate unhashable mappings using exact 0%-collision canonical keys
+seen = {}
+for item in (a, b):
+    seen.setdefault(payload_eq.canonicalize(item), item)
+assert len(seen) == 1
+```
+
+## Projecting Custom Types (`normalizer=`)
+
+Because unsupported types fail closed with `TypeError`, pass a pure, deterministic, non-mutating `normalizer` to
+project domain types into built-in values. It runs **at most once per visited node on entry**:
+
+```python
+from datetime import datetime, timezone
+from decimal import Decimal
+from enum import Enum
+
+from mappingtools.equivalence import Equivalence
+
+
+def project_domain(value: object) -> object:
+    if isinstance(value, Decimal):
+        return ('decimal', str(value.normalize()))
+    if isinstance(value, datetime):
+        dt = value.astimezone(timezone.utc) if value.tzinfo else value
+        return ('datetime', dt.isoformat())
+    if isinstance(value, Enum):
+        return ('enum', type(value).__qualname__, value.value)
+    return value
+
+
+class Status(Enum):
+    OK = 'ok'
+
+
+eq = Equivalence(normalizer=project_domain)
+left = {'price': Decimal('10.00'), 'at': datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc), 'status': Status.OK}
+right = {'price': Decimal('10'), 'at': datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc), 'status': Status.OK}
+
+assert eq.equal(left, right) is True
+```
+
 ## Custom Hasher Factories
 
 By default, `fingerprint()` uses `hashlib.blake2b(digest_size=32, person=b'mt.eq.v1')` with wire version
@@ -92,10 +156,15 @@ custom_blake = eq.fingerprint({'a': 1}, hasher=partial(hashlib.blake2b, digest_s
 
 ## Integrating with `combine()`
 
+Combine `Equivalence` with [Controlled Descent (`stop_when`)](operators.md#controlled-descent-stop_when) to resolve
+and measure stopped `dict`/`list` atoms cleanly — see also [Recipe #34](../recipes.md) for a complete runnable
+end-to-end example.
+
 ```python
 from mappingtools.equivalence import Equivalence, SequenceMode
 from mappingtools.operators import combine
 from mappingtools.resolvers import DecisionMetric, Resolver
+from mappingtools.transformers import simplify
 from mappingtools.traversal import StopRule
 
 tag_eq = Equivalence(sequence_mode=SequenceMode.SET, case_sensitive=False)
@@ -124,13 +193,33 @@ unioned = combine(
     stop_when=StopRule.at_key('tags'),
     op=Resolver.union(tag_eq),
 )
-# unioned == {'tags': AtomUnion((['admin', 'ops'], ['viewer']))}
+tags_union = unioned['tags']
+assert len(tags_union) == 2
+assert list(tags_union) == [['admin', 'ops'], ['viewer']]
+assert ['OPS', 'ADMIN'] in tags_union          # `in` is equivalence-aware under tags_union.eq
+assert tags_union.eq == tag_eq
+assert simplify(unioned) == {'tags': [['admin', 'ops'], ['viewer']]}  # JSON-export friendly
+
+# 3. Multiple bound metrics side by side using custom `name=`
+ci = Equivalence(case_sensitive=False)
+_, compared = combine(
+    {'name': 'Alice'},
+    {'name': 'alice'},
+    op=Resolver.LAST,
+    decision_metrics=[
+        DecisionMetric.CONFLICT_COUNT.with_equivalence(ci, name='CI_CONFLICTS'),
+        DecisionMetric.CONFLICT_COUNT.with_equivalence(Equivalence.STRICT, name='STRICT_CONFLICTS'),
+    ],
+)
+assert compared['CI_CONFLICTS'] == {'name': 0}
+assert compared['STRICT_CONFLICTS'] == {'name': 1}
 ```
 
 !!! warning "Common Pitfalls"
 
     - **`Resolver.union(eq)` collects whole atoms:** It deduplicates distinct conflicting values into an `AtomUnion`
-      rather than flattening or merging list elements.
+      rather than flattening or merging list elements. Note also that `in` checks equivalence under `union.eq`,
+      whereas `==` performs strict multiset comparison of the stored representatives.
     - **`float_precision` boundary cliffs:** Quantization rounds with IEEE-754 banker's rounding (`round(2.5, 0) == 2.0`,
       `round(2.675, 2) == 2.67`), so adjacent numbers straddling a midpoint fall into different buckets.
     - **`Equivalence.JSON` is not a JSON validator:** It does not reject `NaN`, `±Infinity`, `bytes`, `tuple`, or `set`.
