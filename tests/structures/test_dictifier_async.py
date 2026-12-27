@@ -1,7 +1,5 @@
 import asyncio
 
-import pytest
-
 from mappingtools.structures import Dictifier
 
 
@@ -22,8 +20,8 @@ class AsyncGreeter:
         await asyncio.sleep(0.01)
         return f"Hello, {self.name}!"
 
-@pytest.mark.asyncio
-async def test_dictifier_async_method():
+
+def test_dictifier_async_method():
     """Test calling an async method on a Dictifier."""
     # Arrange
     greeters = Dictifier[AsyncGreeter]({
@@ -32,7 +30,7 @@ async def test_dictifier_async_method():
     })
 
     # Act
-    results = await greeters.greet()
+    results = asyncio.run(greeters.greet())
 
     # Assert
     assert isinstance(results, Dictifier)
@@ -42,8 +40,8 @@ async def test_dictifier_async_method():
         "b": "Hello, Bob!",
     }
 
-@pytest.mark.asyncio
-async def test_dictifier_async_method_untyped():
+
+def test_dictifier_async_method_untyped():
     """Test calling an untyped async method falls back to auto mode."""
     # Arrange
     greeters = Dictifier[AsyncGreeter]({
@@ -52,7 +50,7 @@ async def test_dictifier_async_method_untyped():
     })
 
     # Act
-    results = await greeters.greet_untyped()
+    results = asyncio.run(greeters.greet_untyped())
 
     # Assert
     assert isinstance(results, Dictifier)
@@ -62,8 +60,8 @@ async def test_dictifier_async_method_untyped():
         "b": "Hi, Bob!",
     }
 
-@pytest.mark.asyncio
-async def test_dictifier_async_chaining():
+
+def test_dictifier_async_chaining():
     """Test chaining after awaiting an async result."""
     # Arrange
     greeters = Dictifier[AsyncGreeter]({
@@ -71,13 +69,13 @@ async def test_dictifier_async_chaining():
     })
 
     # Act
-    result = (await greeters.greet()).upper()
+    result = asyncio.run(greeters.greet()).upper()
 
     # Assert
     assert result == {"a": "HELLO, ALICE!"}
 
-@pytest.mark.asyncio
-async def test_dictifier_async_broken_hint():
+
+def test_dictifier_async_broken_hint():
     """Test calling an async method with a broken type hint falls back to auto mode."""
     # Arrange
     greeters = Dictifier[AsyncGreeter]({
@@ -85,7 +83,7 @@ async def test_dictifier_async_broken_hint():
     })
 
     # Act
-    results = await greeters.greet_broken_hint()
+    results = asyncio.run(greeters.greet_broken_hint())
 
     # Assert
     assert isinstance(results, Dictifier)
@@ -94,8 +92,8 @@ async def test_dictifier_async_broken_hint():
         "a": "Hello, Alice!",
     }
 
-@pytest.mark.asyncio
-async def test_dictifier_auto_async_method():
+
+def test_dictifier_auto_async_method():
     """Test calling an async method on a Dictifier in auto mode."""
     # Arrange
     greeters = Dictifier.auto({
@@ -104,7 +102,7 @@ async def test_dictifier_auto_async_method():
     })
 
     # Act
-    results = await greeters.greet()
+    results = asyncio.run(greeters.greet())
 
     # Assert
     assert isinstance(results, Dictifier)
