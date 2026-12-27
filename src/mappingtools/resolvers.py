@@ -7,14 +7,13 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
-from typing import Any, Literal, Protocol, cast
+from typing import Any, Final, Literal, Protocol, cast
 
 from mappingtools._compat import _patch_frozen_slots
 from mappingtools.equivalence import (
     Equivalence,
     _AtomUnionBase,
     _format_atom,
-    _is_container,
     _UnsupportedTypeError,
 )
 from mappingtools.typing import MISSING, Combine, T, Tree
@@ -28,6 +27,7 @@ __all__ = [
     'NumericResolver',
     'Resolver',
     'ResolverType',
+    'UnionCombine',
 ]
 
 try:
@@ -64,11 +64,23 @@ def _is_same_value(first: Any, second: Any) -> bool:
     return type(first) is type(second) and first == second
 
 
-def _is_same_scalar(first: Any, second: Any) -> bool:
-    """Compare two scalars deterministically, treating two `NaN` floats as equal."""
-    if _is_same_value(first, second):
+_EXACT_IMMUTABLE_SCALARS: Final[frozenset[type]] = frozenset((bool, int, float, str, bytes))
+
+
+def _is_exact_scalar_equal(first: Any, second: Any) -> bool:
+    """Compare two exact built-in immutable scalars without invoking custom `__eq__`."""
+    if first is None or second is None:
+        return first is None and second is None
+    if first is MISSING or second is MISSING:
+        return first is MISSING and second is MISSING
+    tf = type(first)
+    if tf not in _EXACT_IMMUTABLE_SCALARS or tf is not type(second):
+        return False
+    if tf is bool:
+        return first is second
+    if tf is float and math.isnan(first) and math.isnan(second):
         return True
-    return type(first) is float and type(second) is float and math.isnan(first) and math.isnan(second)
+    return bool(first == second)
 
 
 def _all_resolver(first: Any, last: Any) -> Any:
@@ -163,37 +175,6 @@ def _reconstruct_atom_union(items: tuple[Any, ...], eq: Equivalence) -> 'AtomUni
     return AtomUnion(items, eq=eq)
 
 
-def _strict_atom_keys(union: 'AtomUnion') -> Counter[tuple[Any, ...]]:
-    """Build strict multiset comparison keys without failing on projected or filtered atoms."""
-    strict = Equivalence.STRICT
-    strict_proj: Equivalence | None = None
-    proj_prefix: tuple[Any, ...] | None = None
-    counts: Counter[tuple[Any, ...]] = Counter()
-    for value in union._entries.values():
-        try:
-            key = strict.canonicalize(value)
-        except (_UnsupportedTypeError, ValueError):
-            if strict_proj is None or proj_prefix is None:
-                eq = union._eq
-                norm = eq.normalizer
-                try:
-                    hash(norm)
-                except TypeError:
-                    norm_token: Any = id(norm)
-                else:
-                    norm_token = norm
-                strict_proj = Equivalence(
-                    normalizer=norm,
-                    ignore_keys=eq.ignore_keys,
-                    key_case_sensitive=eq._effective_key_case_sensitive,
-                    ignore_none_values=eq.ignore_none_values,
-                )
-                proj_prefix = ('projected', norm_token, eq._canonical_ignore_keys)
-            key = (*proj_prefix, strict_proj.canonicalize(value))
-        counts[key] += 1
-    return counts
-
-
 class AtomUnion(_AtomUnionBase):
     """Frozen, slotted union of distinct equivalence classes (not a `tuple`).
 
@@ -284,14 +265,25 @@ class AtomUnion(_AtomUnionBase):
         strict = Equivalence.STRICT
         if self._eq == strict and other._eq == strict:
             return self._entries.keys() == other._entries.keys()
-        return _strict_atom_keys(self) == _strict_atom_keys(other)
+        if (
+            self._eq.normalizer is None
+            and not self._eq._canonical_ignore_keys
+            and other._eq.normalizer is None
+            and not other._eq._canonical_ignore_keys
+        ):
+            return Counter(strict.canonicalize(v) for v in self._entries.values()) == Counter(
+                strict.canonicalize(v) for v in other._entries.values()
+            )
+        return Counter(self._eq._strict_canonicalize(v) for v in self._entries.values()) == Counter(
+            other._eq._strict_canonicalize(v) for v in other._entries.values()
+        )
 
     def __repr__(self) -> str:
         """Return a bounded representation of the representative atoms."""
-        return f"AtomUnion({_format_atom(tuple(self._entries.values()))})"
+        return _format_atom(self)
 
 
-class _UnionCombine(Protocol):
+class UnionCombine(Protocol):
     """Callable matching `Combine` with named `first`/`last` parameters and `AtomUnion` return."""
 
     def __call__(self, first: Any, last: Any) -> AtomUnion:
@@ -315,13 +307,13 @@ def _union_with_eq(
     eq: Equivalence,
     *,
     keep: Literal['first', 'last'] = 'first',
-) -> _UnionCombine:
+) -> UnionCombine:
     _validate_eq(eq)
     _validate_keep(keep)
 
     def resolve(first: Any, last: Any) -> AtomUnion:
         if isinstance(first, AtomUnion) and (first._eq is eq or first._eq == eq):
-            merged = dict(first._entries)
+            merged = first._entries.copy()
         elif isinstance(first, AtomUnion):
             merged = {}
             for v in first:
@@ -354,6 +346,45 @@ class DecisionMetricOperator(Protocol):
         ...
 
 
+def _make_provenance_eq_op(eq: Equivalence) -> DecisionMetricOperator:
+    def op(t1: Any, t2: Any, resolved: Any) -> int | None:
+        if t1 is MISSING:
+            return 1
+        if t2 is MISSING:
+            return 0
+        if isinstance(resolved, (dict, list)):
+            if resolved is t1:
+                return 0
+            if resolved is t2:
+                return 1
+            if eq.equal(resolved, t1):
+                return 0
+            if eq.equal(resolved, t2):
+                return 1
+            return None
+        if eq.equal(resolved, t1):
+            if _is_exact_scalar_equal(t1, t2):
+                return 0
+            if type(resolved) in _EXACT_IMMUTABLE_SCALARS or resolved is None or resolved is MISSING:
+                if _is_exact_scalar_equal(resolved, t1):
+                    return 0
+                if _is_exact_scalar_equal(resolved, t2):
+                    return 1
+                return 0
+            if isinstance(resolved, (tuple, frozenset)):
+                return 0
+            if resolved is t1:
+                return 0
+            if resolved is t2:
+                return 1
+            return 0
+        if resolved is t2 or eq.equal(resolved, t2):
+            return 1
+        return None
+
+    return op
+
+
 def _make_eq_metric_op(metric_name: str, eq: Equivalence) -> DecisionMetricOperator:
     if metric_name == 'AUDIT':
         def op(t1: Any, t2: Any, resolved: Any) -> str:
@@ -384,26 +415,7 @@ def _make_eq_metric_op(metric_name: str, eq: Equivalence) -> DecisionMetricOpera
             return 0 if eq.equal(t1, t2) else 1
         return op
     if metric_name == 'PROVENANCE':
-        def op(t1: Any, t2: Any, resolved: Any) -> int | None:
-            if t1 is MISSING:
-                return 1
-            if t2 is MISSING:
-                return 0
-            eq_t1 = eq.equal(resolved, t1)
-            eq_t2 = eq.equal(resolved, t2)
-            if eq_t1 and eq_t2:
-                if _is_container(resolved) or not _is_same_scalar(t1, t2):
-                    if resolved is t1:
-                        return 0
-                    if resolved is t2:
-                        return 1
-                return 0
-            if eq_t1:
-                return 0
-            if eq_t2:
-                return 1
-            return None
-        return op
+        return _make_provenance_eq_op(eq)
     raise ValueError(f"Unsupported DecisionMetric: {metric_name}")
 
 
@@ -534,11 +546,11 @@ class Resolver(Enum):
         eq: Equivalence,
         *,
         keep: Literal['first', 'last'] = 'first',
-    ) -> _UnionCombine:
+    ) -> UnionCombine:
         """Return a resolver collecting distinct whole conflicting atoms into an `AtomUnion`.
 
         Existing `AtomUnion` operands are unpacked/flattened across `reduce()` folds
-        (reusing internal entries in $O(1)$ per class when `operand._eq == eq`).
+        (reusing internal entries in $O(1)$ per class when the operand uses an equal `Equivalence`).
         When two operands belong to the same equivalence class, `keep='first'`
         preserves the earlier representative while `keep='last'` replaces it.
 

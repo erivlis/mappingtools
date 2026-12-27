@@ -1,7 +1,7 @@
 import json
 import math
 import pickle
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, dataclass
 from decimal import Decimal
 from functools import reduce
 from typing import Any
@@ -17,6 +17,31 @@ from mappingtools.typing import MISSING
 
 def _project_decimal(value: Any) -> Any:
     return ('Decimal', str(value)) if isinstance(value, Decimal) else value
+
+
+class _MyTuple(tuple):
+    pass
+
+
+@dataclass
+class _UnhashableDecNorm:
+    tag: str
+
+    def __call__(self, value: Any) -> Any:
+        return (self.tag, str(value)) if isinstance(value, Decimal) else value
+
+
+class _ArrayLike:
+    def __init__(self, data: list[int]) -> None:
+        self.data = data
+
+    def __eq__(self, other: object) -> Any:
+        if not isinstance(other, _ArrayLike):
+            return NotImplemented
+        return _ArrayLike([int(a == b) for a, b in zip(self.data, other.data, strict=True)])
+
+    def __bool__(self) -> bool:
+        raise ValueError('ambiguous truth value')
 
 
 def test_atom_union_contract_immutability_pickle_and_commutativity():
@@ -73,6 +98,7 @@ def test_atom_union_eq_with_normalizer_and_ignore_keys_and_contains_propagation(
     cyclic['self'] = cyclic
     eq_ignore = Equivalence(ignore_keys=['secret'])
     u_ignore = AtomUnion([{'a': 1, 'secret': object()}, {'a': 2, 'secret': cyclic}], eq=eq_ignore)
+    u_ignore_copy = AtomUnion([{'a': 2, 'secret': cyclic}, {'a': 1, 'secret': object()}], eq=eq_ignore)
 
     def boom_normalizer(value: Any) -> Any:
         if value == 'BOOM':
@@ -84,9 +110,53 @@ def test_atom_union_eq_with_normalizer_and_ignore_keys_and_contains_propagation(
     # Act / Assert
     assert u_dec == u_dec
     assert u_dec == AtomUnion([Decimal('2.0'), Decimal('1.0')], eq=eq_dec)
-    assert u_ignore == u_ignore
+    assert u_dec == AtomUnion([Decimal('1.0'), Decimal('2.0')], eq=eq_dec.replace(ignore_keys=['unused']))
+    assert u_ignore == u_ignore_copy
     with pytest.raises(TypeError, match='normalizer bug'):
         _ = 'BOOM' in u_boom
+
+    # ignore_keys matched via non-strict numeric, precision, sequence, and container-type options
+    for eq, atom in (
+        (Equivalence.JSON.replace(ignore_keys=[1]), {1.0: object(), 'a': 1}),
+        (Equivalence(ignore_keys=[1.001], float_precision=2), {1.004: object(), 'a': 1}),
+        (Equivalence(ignore_keys=[(1, 2)], sequence_mode=SequenceMode.SET), {(2, 1): object(), 'a': 1}),
+        (Equivalence.JSON.replace(ignore_keys=[(1, 2)]), {_MyTuple((1, 2)): object(), 'a': 1}),
+    ):
+        u_a = AtomUnion([atom], eq=eq)
+        u_b = AtomUnion([atom], eq=eq)
+        assert u_a == u_b
+    eq_num_1 = Equivalence(ignore_keys=[1], strict_numeric_types=False)
+    eq_num_2 = Equivalence(ignore_keys=[1.0], strict_numeric_types=False)
+    assert eq_num_1 == eq_num_2
+    assert AtomUnion([{1: object()}], eq=eq_num_1) == AtomUnion([{1: object()}], eq=eq_num_2)
+
+    # Mixed ignore_none_values / key_case_sensitive must NOT produce false positives
+    ua = AtomUnion([{'k': object(), 'a': 1, 'b': None}], eq=Equivalence(ignore_keys=['k'], ignore_none_values=True))
+    ub = AtomUnion([{'k': object(), 'a': 1}], eq=Equivalence(ignore_keys=['k'], ignore_none_values=False))
+    assert ua != ub
+    uc = AtomUnion([{'k': object(), 'A': 1}], eq=Equivalence(ignore_keys=['k'], key_case_sensitive=False))
+    ud = AtomUnion([{'k': object(), 'a': 1}], eq=Equivalence(ignore_keys=['k'], key_case_sensitive=True))
+    assert uc != ud
+    assert (
+        AtomUnion([{'A': Decimal('1')}], eq=Equivalence(normalizer=_project_decimal, case_sensitive=False))
+        != AtomUnion([{'a': Decimal('1')}], eq=Equivalence(normalizer=_project_decimal, case_sensitive=True))
+    )
+    assert (
+        AtomUnion(
+            [{'a': Decimal('1'), 'b': None}],
+            eq=Equivalence(normalizer=_project_decimal, ignore_none_values=True),
+        )
+        != AtomUnion(
+            [{'a': Decimal('1')}],
+            eq=Equivalence(normalizer=_project_decimal, ignore_none_values=False),
+        )
+    )
+
+    # Unhashable value-equal callable normalizer preserves equality and pickle roundtrip
+    un_1 = AtomUnion([Decimal('1.0')], eq=Equivalence(normalizer=_UnhashableDecNorm('v1')))
+    un_2 = AtomUnion([Decimal('1.0')], eq=Equivalence(normalizer=_UnhashableDecNorm('v1')))
+    assert un_1 == un_2
+    assert pickle.loads(pickle.dumps(un_1)) == un_1
 
 
 def test_resolver_union_reuse_keep_and_associativity():
@@ -104,8 +174,19 @@ def test_resolver_union_reuse_keep_and_associativity():
     cross_right = union_first(['b'], AtomUnion([['a'], ['A']], eq=other_eq))
 
     # Fast-path verification: same _eq reuses existing _entries without re-canonicalizing
-    acc = union_first(['a'], ['b'])
-    acc_next = union_first(acc, ['c'])
+    norm_calls = 0
+
+    def spy_norm(value: Any) -> Any:
+        nonlocal norm_calls
+        norm_calls += 1
+        return value
+
+    spy_eq = Equivalence(sequence_mode=SequenceMode.SET, case_sensitive=False, normalizer=spy_norm)
+    spy_union = Resolver.union(spy_eq, keep='first')
+    acc = spy_union(['a'], ['b'])
+    norm_calls = 0
+    acc_next = spy_union(acc, ['c'])
+    assert norm_calls == 2  # only ['c'] and 'c' are canonicalized; acc entries are reused
 
     # ignore_keys=[True] vs [1] must NOT share the fast path
     eq_int = Equivalence(ignore_keys=[1])
@@ -212,12 +293,24 @@ def test_provenance_scalar_determinism_and_audit_truncation():
     # Assert
     assert m_strict['PROVENANCE'] == {'small': 0, 'big': 0, 'flag': 0, 'pi': 0, 's': 0}
     assert prov_strict(math.nan, math.nan, math.nan) == 0
+    assert prov_json(1.0, 1, int(1.0)) == 1
+    assert prov_json(1000.0, int('1000'), int(1000.0)) == 1
+    assert prov_ci('A', 'a', chr(97)) == 1
+    assert prov_ci('Alice', 'alice', 'Alice'.lower()) == 1
+    assert prov_strict(tuple(range(1, 3)), tuple(range(1, 3)), tuple(range(1, 3))) == 0
+    assert prov_strict((), (), ()) == 0
     assert m_ci['PROVENANCE'] == {'name': 1}
     assert m_json['PROVENANCE'] == {'n': 1}
     assert m_union['PROVENANCE'] == {'x': None}
     assert prov_strict('a', 'b', 'a') == 0
     assert prov_strict('a', 'b', 'b') == 1
     assert prov_strict('a', 'b', 'c') is None
+
+    # ArrayLike objects with non-bool __eq__ must not crash bound PROVENANCE
+    arr_eq = Equivalence(normalizer=lambda v: v.data if isinstance(v, _ArrayLike) else v)
+    arr_prov = DecisionMetric.PROVENANCE.with_equivalence(arr_eq)
+    a1, a2 = _ArrayLike([1, 2]), _ArrayLike([1, 2])
+    assert arr_prov(a1, a2, a2) == 1
     with pytest.raises(TypeError, match='Unsupported type'):
         prov_strict(Decimal('1'), Decimal('2'), Decimal('2'))
 

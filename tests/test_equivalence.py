@@ -1,7 +1,9 @@
 import ast
+import gc
 import hashlib
 import math
 import time
+import weakref
 from collections import ChainMap, Counter, OrderedDict, UserDict, defaultdict
 from collections.abc import Mapping
 from dataclasses import FrozenInstanceError, asdict, dataclass
@@ -15,7 +17,7 @@ import pytest
 
 import mappingtools
 from mappingtools.collectors import AutoMapper
-from mappingtools.equivalence import FORMAT_VERSION, Equivalence, SequenceMode
+from mappingtools.equivalence import FORMAT_VERSION, Equivalence, SequenceMode, _format_atom
 from mappingtools.resolvers import AtomUnion, Resolver
 from mappingtools.typing import MISSING
 
@@ -42,6 +44,19 @@ class Order:
 @dataclass
 class Box:
     value: Any
+
+
+@dataclass(frozen=True)
+class KeyBox:
+    val: int
+
+
+class _NonBoolEqNormalizer:
+    def __eq__(self, other: object) -> Any:
+        raise ValueError('ambiguous truth value')
+
+    def __call__(self, value: Any) -> Any:
+        return value
 
 
 class EphemeralItemMapping(Mapping[str, Any]):
@@ -166,6 +181,7 @@ def test_format_version_constant_and_top_level_export():
         (Equivalence.JSON, AtomUnion([1, 2]), [1, 2], False),
         (Equivalence.STRICT, '\ud800', '\ud800', True),
         (Equivalence.STRICT, '\ud800', '\ud801', False),
+        (Equivalence.STRICT, '\ud800\udc00', '\U00010000', False),
         (
             Equivalence(sequence_mode=SequenceMode.MULTISET),
             ['a', 'b', 'a'],
@@ -429,9 +445,11 @@ def test_mapping_subclasses_automapper_custom_and_factory_local_types():
     for m in (cm, mp, ud, cnt):
         _assert_oracle(Equivalence.JSON, m, {'a': 1, 'b': 2}, True)
 
-    # AutoMapper must not be mutated by equal()
-    am = AutoMapper({'b': 'A'})
+    # AutoMapper must not be mutated by equal() (populated via key access, not dict alphabet)
+    am = AutoMapper()
+    _ = am['b']
     before_keys = list(am.keys())
+    assert len(am) == 1
     assert Equivalence.JSON.equal(am, {'a': 'B'}) is False
     assert list(am.keys()) == before_keys
 
@@ -474,15 +492,48 @@ def test_mapping_subclasses_automapper_custom_and_factory_local_types():
     _assert_oracle(Equivalence.STRICT, s1({1, 2}), s2({1, 2}), True)
 
 
+def test_eq_mappings_unequal_length_non_str_keys_and_mutable_ignore_keys():
+    # Arrange / Act / Assert — unequal-length dicts with non-str keys still validate
+    for eq, left, right in (
+        (Equivalence.STRICT, {float('nan'): 1, float('-nan'): 2}, {}),
+        (Equivalence(float_precision=0), {1.1: 1, 1.2: 2}, {}),
+        (Equivalence(sequence_mode=SequenceMode.SET), {(1, 2): 1, (2, 1): 2}, {}),
+    ):
+        with pytest.raises(ValueError, match='Duplicate normalized mapping key'):
+            eq.equal(left, right)
+    with pytest.raises(TypeError, match='Unsupported type'):
+        Equivalence.STRICT.equal({'a': 1, 'b': 2}, {ColorStr.RED: 1})
+
+    # Mutable containers inside ignore_keys are snapshotted at construction
+    ba = bytearray(b'secret')
+    nested = [bytearray(b'inner')]
+    eq_ba = Equivalence(ignore_keys=[ba, ('wrap', nested)])
+    ba[:] = b'public'
+    nested[0][:] = b'tamper'
+    nested.append(bytearray(b'extra'))
+    assert eq_ba.equal({b'secret': 1}, {}) is True
+    assert eq_ba.replace(case_sensitive=False).equal({b'secret': 1}, {}) is True
+    assert "b'secret'" in repr(eq_ba)
+    assert 'tamper' not in repr(eq_ba)
+
+    # Custom normalizer with non-bool __eq__ must not crash Equivalence.__repr__
+    eq_nb = Equivalence(normalizer=_NonBoolEqNormalizer())
+    assert 'normalizer=' in repr(eq_nb)
+
+
 def test_normalizer_single_shot_counts_and_key_collision():
     # Arrange
     calls: list[Any] = []
 
     def track(value):
         calls.append(value)
-        return None if value == 'DROP' else value
+        if value == 'DROP':
+            return None
+        return ('KeyBox', value.val) if isinstance(value, KeyBox) else value
 
     eq_drop = Equivalence(ignore_none_values=True, normalizer=track)
+    eq_ik = Equivalence(ignore_keys=['ignored'], normalizer=track)
+    eq_n = Equivalence(normalizer=track)
     eq_key_collide = Equivalence(normalizer=lambda v: 'k' if v in ('a', 'b') else v)
 
     # Act / Assert — single-shot check under ignore_none_values=True
@@ -490,6 +541,14 @@ def test_normalizer_single_shot_counts_and_key_collision():
     assert eq_drop.equal({'x': 1, 'y': 'DROP'}, {'x': 1, 'y': 'DROP'}) is True
     assert calls.count(1) == 2
     assert calls.count('DROP') == 2
+
+    sub = {'z': 99}
+    calls.clear()
+    assert len(eq_drop.fingerprint({'a': sub, 'b': sub})) == 32
+    assert sum(1 for x in calls if x is sub) == 1
+    calls.clear()
+    assert eq_drop.equal({'a': sub, 'b': sub}, {'a': sub, 'b': sub}) is True
+    assert sum(1 for x in calls if x is sub) == 2
 
     calls.clear()
     assert eq_drop.canonicalize({'x': 1, 'y': 'DROP'}) == (
@@ -504,6 +563,19 @@ def test_normalizer_single_shot_counts_and_key_collision():
     assert len(eq_drop.fingerprint({'x': 1, 'y': 'DROP'})) == 32
     assert calls.count(1) == 1
     assert calls.count('DROP') == 1
+
+    # Single-shot check for container mapping-key children under ignore_keys and digest collisions
+    calls.clear()
+    eq_ik.fingerprint({(1, 2): 'v'})
+    assert calls.count(1) == 1
+    assert calls.count(2) == 1
+    calls.clear()
+    eq_ik.fingerprint({KeyBox(42): 'v'})
+    assert calls.count('KeyBox') == 1
+    assert calls.count(42) == 1
+    calls.clear()
+    eq_n.fingerprint({frozenset({i}): f"v{i}" for i in range(20)}, digest_size=1)
+    assert all(calls.count(i) == 1 for i in range(20))
 
     # Normalizer-induced mapping key collision raises ValueError
     for fn in (eq_key_collide.canonicalize, eq_key_collide.fingerprint, lambda d: eq_key_collide.equal(d, {})):
@@ -641,6 +713,34 @@ def test_tiny_digest_size_duplicate_key_check_and_order_invariance():
     # Assert
     assert len(digest_fwd) == 1
     assert digest_fwd == digest_rev
+    with pytest.raises(ValueError, match='Duplicate normalized mapping key'):
+        eq.fingerprint({(1, 2): 'a', (2, 1): 'b'}, digest_size=1)
+
+
+def test_type_prefix_cache_does_not_retain_dynamic_classes_and_bounded_atom_union_repr():
+    # Arrange
+    def make_dynamic_type():
+        class DynDict(dict):
+            payload = bytearray(1024 * 64)
+
+        Equivalence.STRICT.fingerprint(DynDict({'a': 1}))
+        return weakref.ref(DynDict)
+
+    ref = make_dynamic_type()
+    gc.collect()
+    assert ref() is None
+
+    # Nested AtomUnion DAG repr must stay bounded in O(1)
+    nested = AtomUnion([0])
+    for _ in range(20):
+        nested = AtomUnion([(0, nested), (1, nested)])
+    start = time.perf_counter()
+    rendered = repr(nested)
+    formatted = _format_atom(nested)
+    elapsed = time.perf_counter() - start
+    assert '...' in rendered
+    assert rendered == formatted
+    assert elapsed < 0.25
 
 
 def test_bounded_error_formatting_for_container_subclass_dags():
