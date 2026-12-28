@@ -1,8 +1,21 @@
-## v0.19.1 (2026-12-25)
+## v0.20.0 (2026-12-28)
+
+### Feat
+
+- **equivalence**: add structural equivalence, fingerprinting, and resolver/metric integration
+- **operators**: add controlled descent stop rules and decision-tree metrics (#7)
 
 ### Fix
 
+- **equivalence**: memoize container digests unconditionally
+- **equivalence**: resolve second-pass council edge cases and hot-path regressions
+- **equivalence**: address council review findings for structural equivalence
+- **equivalence**: work around Python <3.13 frozen slots setattr bug
 - **operators**: fix combine key order, missing guard, metric iterables, and bool/int strictness (#6)
+
+### Refactor
+
+- **equivalence**: handle scalars before tracking ancestors
 
 ## v0.19.0 (2026-10-17)
 
