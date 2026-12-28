@@ -10,7 +10,14 @@ import pytest
 
 from mappingtools.equivalence import Equivalence, SequenceMode
 from mappingtools.operators import combine
-from mappingtools.resolvers import AtomUnion, BoundDecisionMetric, DecisionMetric, Resolver
+from mappingtools.resolvers import (
+    AtomUnion,
+    BoundDecisionMetric,
+    DecisionMetric,
+    Resolver,
+    _is_exact_scalar_equal,
+    _make_eq_metric_op,
+)
 from mappingtools.traversal import StopRule
 from mappingtools.typing import MISSING
 
@@ -374,3 +381,68 @@ def test_end_to_end_union_in_combine():
 
     # Assert
     assert unioned == {'tags': AtomUnion([['admin', 'ops'], ['viewer']], eq=tag_eq)}
+
+
+def test_resolver_and_bound_metric_branch_coverage():
+    # Arrange
+    eq_strict = Equivalence.STRICT
+    eq_json = Equivalence.JSON
+    prov_strict = DecisionMetric.PROVENANCE.with_equivalence(eq_strict)
+    prov_json = DecisionMetric.PROVENANCE.with_equivalence(eq_json)
+
+    # _is_exact_scalar_equal for None and MISSING
+    assert _is_exact_scalar_equal(None, None) is True
+    assert _is_exact_scalar_equal(None, 1) is False
+    assert _is_exact_scalar_equal(MISSING, MISSING) is True
+    assert _is_exact_scalar_equal(MISSING, 1) is False
+
+    # AtomUnion.__eq__ length mismatch and same-STRICT fast path
+    assert AtomUnion([1, 2]) != AtomUnion([1])
+    assert AtomUnion([1, 2], eq=eq_strict) == AtomUnion([2, 1], eq=eq_strict)
+
+    # PROVENANCE on dict containers (identity-first and fresh)
+    d1, d2 = {'a': 1}, {'a': 2}
+    assert prov_strict(d1, d2, d1) == 0
+    assert prov_strict(d1, d2, d2) == 1
+    assert prov_strict(d1, d2, {'a': 1}) == 0
+    assert prov_strict(d1, d2, {'a': 2}) == 1
+    assert prov_strict(d1, d2, {'a': 3}) is None
+
+    # PROVENANCE when normalizer equates None with a non-None scalar
+    eq_none_zero = Equivalence(normalizer=lambda v: 0 if v is None else v)
+    prov_nz = DecisionMetric.PROVENANCE.with_equivalence(eq_none_zero)
+    assert prov_nz(None, 0, None) == 0
+
+    # PROVENANCE on custom non-scalar non-tuple/frozenset projected objects
+    class Token:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+    eq_tok = Equivalence(normalizer=lambda v: v.tag if isinstance(v, Token) else v)
+    prov_tok = DecisionMetric.PROVENANCE.with_equivalence(eq_tok)
+    tok1, tok2, tok3 = Token('x'), Token('x'), Token('x')
+    assert prov_tok(tok1, tok2, tok1) == 0
+    assert prov_tok(tok1, tok2, tok2) == 1
+    assert prov_tok(tok1, tok2, tok3) == 0
+
+    # PROVENANCE when resolved is t2 (not equal to t1), equal to t2, or neither
+    assert prov_json({'a': 1}, {'a': 2}, {'a': 2}) == 1
+    assert prov_strict('a', 'b', 'b') == 1
+    assert prov_strict('a', 'b', 'c') is None
+
+    # PROVENANCE scalar tie-break where eq.equal(resolved, t1) is True with distinct scalar values
+    eq_ci = Equivalence(case_sensitive=False)
+    prov_ci = DecisionMetric.PROVENANCE.with_equivalence(eq_ci)
+    assert prov_ci('Alice', 'alice', 'ALICE') == 0
+
+    # _make_eq_metric_op unsupported metric name
+    with pytest.raises(ValueError, match='Unsupported DecisionMetric'):
+        _make_eq_metric_op('NO_SUCH_METRIC', eq_strict)
+
+    # BoundDecisionMetric direct validation
+    with pytest.raises(TypeError, match='metric must be DecisionMetric'):
+        BoundDecisionMetric('AUDIT', eq_strict, 'AUDIT')  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match='name must be str'):
+        BoundDecisionMetric(DecisionMetric.AUDIT, eq_strict, 123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match='non-empty'):
+        BoundDecisionMetric(DecisionMetric.AUDIT, eq_strict, '')

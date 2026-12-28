@@ -790,3 +790,176 @@ def test_golden_v1_digest_vectors(eq, value, expected_hex):
 
     # Assert
     assert actual_hex == expected_hex
+
+
+def test_equivalence_remaining_branches_and_edge_cases():
+    # Arrange — container subclasses for _BoundedRepr and _eq_dispatch_containers
+    class MyList(list):
+        pass
+
+    class MySet(set):
+        pass
+
+    class MySet2(set):
+        pass
+
+    class MyDict(dict):
+        pass
+
+    # _BoundedRepr covers list and set subclasses
+    assert 'MyList(' in _format_atom(MyList([1, 2, 3]))
+    assert 'MySet(' in _format_atom(MySet({1, 2}))
+
+    # _snapshot_ignore_key covers None, MISSING, cyclic list, NamedTuple, dict, set, frozenset, Decimal
+    cyc: list[Any] = []
+    cyc.append(cyc)
+    with pytest.raises(ValueError, match='Circular reference'):
+        Equivalence(ignore_keys=[cyc])
+
+    eq_snap = Equivalence(
+        ignore_keys=[None, MISSING, Point(1, 2), {'a': 1}, {1, 2}, frozenset({3}), Decimal('1.0')],
+        normalizer=lambda v: ('D', str(v)) if isinstance(v, Decimal) else v,
+    )
+    assert eq_snap.equal({Point(1, 2): 'drop', Decimal('1.0'): 'drop'}, {}) is True
+
+    # Equivalence.__repr__ prints every non-default option flag
+    eq_full = Equivalence(
+        ordered_mappings=True,
+        key_case_sensitive=True,
+        ignore_none_values=True,
+        float_precision=2,
+    )
+    rendered = repr(eq_full)
+    assert 'ordered_mappings=True' in rendered
+    assert 'key_case_sensitive=True' in rendered
+    assert 'ignore_none_values=True' in rendered
+    assert 'float_precision=2' in rendered
+
+    # _canon_node / _hash_scalar_or_container / _eq_nodes catch normalizer returning ancestor container
+    parent_l: list[Any] = [1]
+    parent_r: list[Any] = [1]
+    eq_self_cycle = Equivalence(normalizer=lambda v: parent_l if v == 1 else v)
+    with pytest.raises(ValueError, match='Circular reference'):
+        eq_self_cycle.canonicalize(parent_l)
+    with pytest.raises(ValueError, match='Circular reference'):
+        eq_self_cycle.fingerprint(parent_l)
+    with pytest.raises(ValueError, match='Circular reference'):
+        eq_self_cycle.equal(parent_l, parent_r)
+    parent_r2: list[Any] = [2]
+    eq_right_cycle = Equivalence(normalizer=lambda v: parent_r2 if v == 2 else v)
+    with pytest.raises(ValueError, match='Circular reference'):
+        eq_right_cycle.equal([1], parent_r2)
+
+    # _hash_scalar_or_container when normalizer projects container -> scalar
+    eq_collapse = Equivalence(normalizer=lambda v: 42 if isinstance(v, list) else v)
+    assert eq_collapse.fingerprint([1, 2]) == eq_collapse.fingerprint(42)
+
+    # Large (>= 4096 bytes) streaming str, bytes, and bytearray produce exact TLV digests
+    big_str = 'a' * 5000
+    big_bytes = b'b' * 5000
+    big_ba = bytearray(big_bytes)
+    expected_str = hashlib.blake2b(
+        b'\x06' + (5000).to_bytes(8, 'big') + big_str.encode('utf-8'),
+        digest_size=32,
+        person=b'mt.eq.v1',
+    ).digest()
+    expected_bytes = hashlib.blake2b(
+        b'\x07' + (5000).to_bytes(8, 'big') + big_bytes,
+        digest_size=32,
+        person=b'mt.eq.v1',
+    ).digest()
+    assert Equivalence.STRICT.fingerprint(big_str) == expected_str
+    assert Equivalence.STRICT.fingerprint(big_bytes) == expected_bytes
+    assert Equivalence.STRICT.fingerprint(big_ba) == expected_bytes
+
+    # _record_unique_key with canon_ignore active and colliding container keys at digest_size=1
+    eq_ik_set = Equivalence(sequence_mode=SequenceMode.SET, ignore_keys=['drop'])
+    d_fwd = {frozenset({i}): i for i in range(20)}
+    d_rev = dict(reversed(list(d_fwd.items())))
+    assert eq_ik_set.fingerprint(d_fwd, digest_size=1) == eq_ik_set.fingerprint(d_rev, digest_size=1)
+
+    # _eq_mappings unequal-length all-str dict fast path
+    assert Equivalence.STRICT.equal({'a': 1, 'b': 2}, {'a': 1}) is False
+
+    # _eq_nodes catches right-side circular reference directly
+    cyc_r: list[Any] = []
+    cyc_r.append(cyc_r)
+    with pytest.raises(ValueError, match='Circular reference'):
+        Equivalence.STRICT.equal([[1]], [cyc_r])
+
+    # _hash_scalar_or_container raises on non-container projected to unsupported non-container
+    with pytest.raises(TypeError, match='Unsupported type'):
+        Equivalence(normalizer=lambda v: object()).fingerprint(1)
+
+    # _eq_dispatch_containers subclass mismatch branches
+    assert Equivalence.STRICT.equal(MyList([1]), MyDict({'a': 1})) is False
+    assert Equivalence.STRICT.equal(MySet({1}), MyDict({'a': 1})) is False
+    assert Equivalence.STRICT.equal(MyList([1]), 'x') is False
+    assert Equivalence.STRICT.equal(MySet({1}), 'x') is False
+    assert Equivalence.STRICT.equal(MySet({1}), MySet2({1})) is False
+    assert Equivalence.STRICT.equal(MyDict({'a': 1}), {'a': 1}) is False
+    assert Equivalence.STRICT.equal(AtomUnion([1]), 'x') is False
+    assert Equivalence.STRICT.equal(MyList([1]), MyList([1])) is True
+    assert Equivalence.STRICT.equal(MySet({1}), MySet({1})) is True
+    assert Equivalence.STRICT.equal(MyDict({'a': 1}), MyDict({'a': 1})) is True
+
+    # _strict_canonicalize full branch matrix (all scalar/container/subclass/projection/cycle paths)
+    eq_sc_all = Equivalence(
+        ignore_keys=['ignored', Decimal('9.9')],
+        normalizer=lambda v: (
+            ('D', str(v))
+            if isinstance(v, Decimal)
+            else ({'replaced': True} if isinstance(v, dict) and 'replace_me' in v else v)
+        ),
+    )
+    sample_a = {
+        'none': None,
+        'missing': MISSING,
+        'bool': True,
+        'nan': float('nan'),
+        'neg_zero': -0.0,
+        'flt': 1.5,
+        'bytes': b'xy',
+        'list': [1, 2],
+        'set': {1, 2},
+        'union': AtomUnion([1, 2]),
+        'nt': Point(1, 2),
+        'sub_list': MyList([3]),
+        'sub_set': MySet({4}),
+        'sub_map': OrderedDict([('k', 1)]),
+        'dec': Decimal('1.0'),
+        'ignored': 'visible_val',
+        'parent_proj': {'replace_me': object()},
+    }
+    sample_b = dict(sample_a)
+    sample_b['neg_zero'] = 0.0
+    sample_b['nan'] = float('-nan')
+    assert eq_sc_all._strict_canonicalize(sample_a) == eq_sc_all._strict_canonicalize(sample_b)
+
+    # _strict_canon_mapping: ignored unsupported key + duplicate strict key
+    assert eq_sc_all._strict_canonicalize({Decimal('9.9'): object()}) is not None
+    with pytest.raises(ValueError, match='Duplicate normalized mapping key'):
+        eq_sc_all._strict_canonicalize(DuplicateKeyMapping([('a', 1), ('a', 2)]))
+
+    # _strict_canon_projected: normalizer returning raw unchanged, cycle, and non-container projection
+    eq_noop = Equivalence(normalizer=lambda v: v)
+    with pytest.raises(TypeError, match='Unsupported type'):
+        eq_noop._strict_canonicalize(object())
+    cyc_obj_holder: dict[str, Any] = {'x': object()}
+    eq_proj_cycle = Equivalence(normalizer=lambda v: cyc_obj_holder if not isinstance(v, dict) else v)
+    with pytest.raises(ValueError, match='Circular reference'):
+        eq_proj_cycle._strict_canonicalize(cyc_obj_holder)
+    with pytest.raises(ValueError, match='Circular reference'):
+        eq_sc_all._strict_canonicalize(cyc)
+    eq_proj_scalar = Equivalence(normalizer=lambda v: 'ok' if isinstance(v, Decimal) else v)
+    assert eq_proj_scalar._strict_canonicalize(Decimal('2.0')) == ('projected', ('decimal', 'Decimal'), ('str', 'ok'))
+    with pytest.raises(TypeError, match='Unsupported type'):
+        Equivalence(ignore_keys=['x'])._strict_canonicalize({'y': object()})
+    with pytest.raises(TypeError, match='Unsupported type'):
+        Equivalence(ignore_keys=['x'], normalizer=lambda v: v)._strict_canonicalize({object(): 1})
+    with pytest.raises(TypeError, match='Unsupported type'):
+        Equivalence(normalizer=lambda v: object() if isinstance(v, Decimal) else v)._strict_canonicalize(
+            Decimal('1.0')
+        )
+    shared_sub = [1, 2]
+    assert Equivalence(ignore_keys=['x'])._strict_canonicalize([shared_sub, shared_sub]) is not None

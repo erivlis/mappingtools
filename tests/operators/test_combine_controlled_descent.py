@@ -4,7 +4,8 @@ import pytest
 
 from mappingtools.operators import combine
 from mappingtools.resolvers import DecisionMetric, Resolver
-from mappingtools.traversal import ANY, PathContext, StopRule
+from mappingtools.traversal import ANY, PathContext, PathRule, StopRule
+from mappingtools.traversal.rules import _PredicateRule
 from mappingtools.typing import MISSING
 
 
@@ -447,3 +448,27 @@ def test_combine_single_frame_handles_depth_over_600():
     for _ in range(650):
         node = node['next']
     assert node == {'leaf': 2}
+
+
+def test_stop_rule_wrapping_and_path_rule_edge_validation():
+    # Arrange
+    base = StopRule.at_key('a')
+
+    # Act / Assert — re-wrapping an existing StopRule
+    assert StopRule(base, needs_context=True) is base
+    no_ctx = StopRule(base, needs_context=False)
+    assert no_ctx.needs_context is False
+    assert repr(no_ctx).endswith('needs_context=False)')
+    with pytest.raises(TypeError, match='needs_context must be bool'):
+        StopRule(base, needs_context='yes')  # type: ignore[arg-type]
+
+    # Direct _PredicateRule validation
+    with pytest.raises(TypeError, match='callable'):
+        _PredicateRule('bad')  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match='needs_context must be bool'):
+        _PredicateRule(lambda a, b, c: True, _needs_context='no')  # type: ignore[arg-type]
+
+    # PathRule direct validation and non-PathRule comparison
+    with pytest.raises(TypeError, match='must be a tuple'):
+        PathRule(segments='a', include_descendants=True)  # type: ignore[arg-type]
+    assert (PathRule(('a',), include_descendants=True) == 'a') is False
