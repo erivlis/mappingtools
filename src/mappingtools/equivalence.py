@@ -864,15 +864,14 @@ class Equivalence:
                 node, active_cs, factory, ancestors, memo, canon_memo, keep_alive, norm_memo, h.update
             )
             digest = _finalize_digest(h)
+            memo[(raw_id, active_cs)] = digest
+            keep_alive.append(raw)
         finally:
             if added_norm:
                 ancestors.discard(node_id)
             if pin_raw:
                 ancestors.discard(raw_id)
 
-        if pin_raw:
-            memo[(raw_id, active_cs)] = digest
-            keep_alive.append(raw)
         out(_TAG_CONTAINER_DIGEST + digest)
         return False
 
@@ -1135,7 +1134,7 @@ class Equivalence:
         if isinstance(node, Mapping):
             self._write_mapping(node, active_cs, factory, ancestors, memo, canon_memo, keep_alive, norm_memo, write)
             return
-        _raise_unsupported(node)
+        _raise_unsupported(node)  # pragma: no cover
 
     def _child_digest(
         self,
@@ -1455,7 +1454,7 @@ class Equivalence:
             return self._eq_mappings(
                 left, right, active_cs, anc_l, anc_r, eq_memo, canon_memo, keep_alive, norm_memo_l, norm_memo_r
             )
-        return False
+        return False  # pragma: no cover
 
     def _eq_dispatch(
         self,

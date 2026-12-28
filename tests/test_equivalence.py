@@ -963,3 +963,23 @@ def test_equivalence_remaining_branches_and_edge_cases():
         )
     shared_sub = [1, 2]
     assert Equivalence(ignore_keys=['x'])._strict_canonicalize([shared_sub, shared_sub]) is not None
+
+    # Key valid under strict comparison yet colliding under case-insensitive ignore_keys check
+    class HashableCaseDupMap(Mapping[str, int]):
+        def __getitem__(self, key: str) -> int:
+            return {'a': 1, 'A': 2}[key]
+
+        def __iter__(self):
+            return iter(('a', 'A'))
+
+        def __len__(self) -> int:
+            return 2
+
+        def __hash__(self) -> int:
+            return 1
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, HashableCaseDupMap)
+
+    eq_ci_ik = Equivalence(ignore_keys=['x'], key_case_sensitive=False)
+    assert eq_ci_ik._strict_canonicalize({HashableCaseDupMap(): 1}) is not None
