@@ -26,6 +26,19 @@ Below is a brief description of the main namespaces within the library:
     | **MeteredDict**        | A dictionary that tracks changes made to it.                                                                             |
     | **nested_defaultdict** | Creates a nested `defaultdict` with specified depth and factory.                                                         |
 
+=== ":lucide-fingerprint: Equivalence"
+
+    This namespace provides declarative structural equivalence, exact canonicalization, and versioned streaming TLV
+    fingerprinting.
+
+    | Symbol             | Description                                                                                                             |
+    |--------------------|-------------------------------------------------------------------------------------------------------------------------|
+    | **Equivalence**    | Immutable specification backing `equal()`, `canonicalize()`, `fingerprint()`, and `fingerprint_hex()` (`STRICT`/`JSON`). |
+    | **SequenceMode**   | Enum configuring sequence order and multiplicity semantics (`ORDERED`, `MULTISET`, `SET`).                              |
+    | **Hasher**         | Protocol for streaming fixed-width binary hash objects compatible with `hashlib` hashers.                               |
+    | **HasherFactory**  | Zero-argument callable type alias returning a fresh `Hasher` instance.                                                  |
+    | **FORMAT_VERSION** | Wire-format version constant (`1`) for versioned streaming TLV digests.                                                 |
+
 === ":lucide-square-asterisk: Operators"
 
     This namespace provides functions that perform operations on mappings.
@@ -54,6 +67,21 @@ Below is a brief description of the main namespaces within the library:
     |-------------|-----------------------------------------------------------------------------------------------------------|
     | **patch**   | Applies a set of changes to a data structure immutably using dot-separated paths or Lenses.               |
     | **project** | Projects a data structure into a new dictionary shape based on a schema of dot-separated paths or Lenses. |
+
+=== ":lucide-scale: Resolvers"
+
+    This namespace defines conflict-resolution strategies, equivalence-bound decision metrics, and `AtomUnion`.
+
+    | Symbol                     | Description                                                                                                                |
+    |----------------------------|----------------------------------------------------------------------------------------------------------------------------|
+    | **Resolver**               | Structural conflict-resolution enum (`FIRST`, `LAST`, `STRICT`, `UNION`, `MARK`, `VOID`, etc.) plus `.strict()`/`.union()`. |
+    | **LogicalResolver**        | Logical/bitwise conflict-resolution enum (`AND`, `OR`, `XOR`).                                                             |
+    | **NumericResolver**        | Numeric conflict-resolution enum (`MAX`, `MIN`, `MUL`, `SUM`, `EMA`).                                                      |
+    | **DecisionMetric**         | Built-in metric enum (`AUDIT`, `CHANGELOG`, `CHANGE_COUNT`, `CONFLICT_COUNT`, `PROVENANCE`) plus `.with_equivalence()`.    |
+    | **BoundDecisionMetric**    | Frozen callable binding a `DecisionMetric` to an `Equivalence` while preserving `.name` and `.of()`.                       |
+    | **AtomUnion**              | Frozen, slotted collection of distinct whole equivalence classes with read-only `.eq` and equivalence-aware `in`.          |
+    | **DecisionMetricOperator** | Protocol for metric callables invoked at `combine()` decision boundaries.                                                  |
+    | **UnionCombine**           | Protocol for binary callables returned by `Resolver.union(eq)`.                                                            |
 
 === ":lucide-square-code: Structures"
 
@@ -85,6 +113,21 @@ Below is a brief description of the main namespaces within the library:
     | **strictify** | Applies strict structural conversion using optional key/value converters. Supports `traversal_registry`.                  |
     | **stringify** | Converts an object into a string representation by recursively processing it by type. Supports `traversal_registry`.      |
 
+=== ":lucide-git-branch: Traversal"
+
+    This namespace provides traversal classification overrides, path coordinates, and controlled-descent stopping rules.
+
+    | Symbol                    | Description                                                                                                     |
+    |---------------------------|-----------------------------------------------------------------------------------------------------------------|
+    | **StopRule**              | Composable, immutable predicate builder and presets (`DEEP`, `MAPPINGS_ONLY`, `SHALLOW`, `EMPTY`, `at`, etc.).  |
+    | **PathRule**              | Exact-lineage stop rule supporting `/` segment chaining and `ANY` wildcards.                                    |
+    | **PathContext**           | Immutable path coordinate descriptor exposing `lineage`, `depth`, `key`, `child()`, and lazy `.lens`.           |
+    | **ANY**                   | Pickle-safe single-segment wildcard singleton for path rules.                                                   |
+    | **StopPredicate**         | Protocol for `(t1, t2, ctx) -> bool` predicates evaluated at matching `dict`/`list` pairs.                      |
+    | **TraversalMode**         | Classification enum (`MAPPING`, `ITERABLE`, `CLASS`, `LEAF`) used to route traversal dispatch.                  |
+    | **TraversalModeRegistry** | Thread-safe registry for overriding traversal classification by class/type.                                     |
+    | **traversal_mode**        | Decorator registering a class's `TraversalMode` in a `TraversalModeRegistry`.                                   |
+
 === ":lucide-square-star: Typing"
 
     This namespace provides custom type hints and utility functions for working with types within the library.
@@ -97,6 +140,7 @@ Below is a brief description of the main namespaces within the library:
     | **EnhancedJsonTree** | A recursive type that extends `JsonTree` by allowing each node to also be of a generic type `T`, in addition to `JsonScalar`s, lists, or dictionaries.                 |
     | **MISSING**          | A sentinel object used to distinguish an explicit missing value from an actual `None` value, particularly in the `operators.merge` function.                           |
     | **Combine**          | A protocol for a callable that takes two objects of type `T` and combines them, returning `T`. Used by the `combine` operator.                                         |
+    | **CombineContainer** | Type alias for concrete container types (`dict[Any, Any] | list[Any]`) traversed recursively by `operators.combine()`.                                                 |
     | **Handler**          | A protocol for a callable that takes an object of a generic type `T` and returns any value.                                                                            |
 
 ## Comparison with Other Libraries

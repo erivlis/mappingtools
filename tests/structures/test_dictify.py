@@ -66,8 +66,7 @@ def test_dictify_decorator_empty():
     assert not greetings
 
 
-@pytest.mark.asyncio
-async def test_dictify_async_method():
+def test_dictify_async_method():
     """Test @dictify with async methods."""
     # Arrange
     @dictify
@@ -90,8 +89,8 @@ async def test_dictify_async_method():
     })
 
     # Act
-    results = await greeters.greet()
-    results_untyped = await greeters.greet_untyped()
+    results = asyncio.run(greeters.greet())
+    results_untyped = asyncio.run(greeters.greet_untyped())
 
     # Assert
     assert isinstance(results, Dictifier)

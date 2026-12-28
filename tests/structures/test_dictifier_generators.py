@@ -1,8 +1,6 @@
 import asyncio
 from collections.abc import AsyncGenerator, Generator
 
-import pytest
-
 from mappingtools.structures import Dictifier
 
 
@@ -46,8 +44,7 @@ def test_dictifier_sync_generator():
     assert list(gen_a) == [1, 2, 3]
     assert list(gen_b) == [1, 2, 3]
 
-@pytest.mark.asyncio
-async def test_dictifier_async_generator():
+def test_dictifier_async_generator():
     """Test that Dictifier returns async generator objects for async generator methods."""
     greeters = Dictifier[GeneratorGreeter]({
         "a": GeneratorGreeter("Alice"),
@@ -80,8 +77,10 @@ async def test_dictifier_async_generator():
     assert hasattr(agen_a, "__aiter__")
 
     # Consume them
-    vals_a = [i async for i in agen_a]
-    vals_b = [i async for i in agen_b]
+    async def collect():
+        return [i async for i in agen_a], [i async for i in agen_b]
+
+    vals_a, vals_b = asyncio.run(collect())
 
     assert vals_a == [1, 2, 3]
     assert vals_b == [1, 2, 3]

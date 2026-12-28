@@ -30,6 +30,7 @@ nav = [
     ] },
     { Guide = [
         "guide/collectors.md",
+        "guide/equivalence.md",
         "guide/operators.md",
         "guide/optics.md",
         "guide/structures.md",

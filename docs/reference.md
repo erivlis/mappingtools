@@ -14,6 +14,10 @@ This page contains the complete API reference for the `mappingtools` library.
 
 ::: mappingtools.collectors
 
+## :lucide-fingerprint: Equivalence
+
+::: mappingtools.equivalence
+
 ## :lucide-square-asterisk: Operators
 
 ::: mappingtools.operators
@@ -21,6 +25,10 @@ This page contains the complete API reference for the `mappingtools` library.
 ## :lucide-square-dot: Optics
 
 ::: mappingtools.optics
+
+## :lucide-scale: Resolvers
+
+::: mappingtools.resolvers
 
 ## :lucide-square-code: Structures
 
