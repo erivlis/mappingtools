@@ -832,10 +832,7 @@ class Equivalence:
         out: Callable[[bytes], None],
     ) -> bool:
         """Write TLV frame via `out()`. Return `False` if an unordered element digest was emitted."""
-        raw_is_c = _is_container(raw)
-        track_raw = raw_is_c or norm_memo is not None
-        raw_id = 0
-        if track_raw:
+        if _is_container(raw) or norm_memo is not None:
             raw_id = id(raw)
             if raw_id in ancestors:
                 raise ValueError('Circular reference detected during equivalence evaluation')
@@ -843,22 +840,22 @@ class Equivalence:
             if cached is not None:
                 out(_TAG_CONTAINER_DIGEST + cached)
                 return False
+        else:
+            raw_id = 0
 
         node = self._norm_once(raw, norm_memo, keep_alive) if norm_memo is not None else raw
-        added_norm = (node is not raw) and _is_container(node)
-        pin_raw = raw_is_c or added_norm
+        if self._write_scalar(node, active_cs, out):
+            return True
+        if not _is_container(node):
+            _raise_unsupported(node)
+        added_norm = node is not raw
         node_id = id(node) if added_norm else 0
-        if added_norm and node_id in ancestors:
-            raise ValueError('Circular reference detected during equivalence evaluation')
-        if pin_raw:
-            ancestors.add(raw_id)
         if added_norm:
+            if node_id in ancestors:
+                raise ValueError('Circular reference detected during equivalence evaluation')
             ancestors.add(node_id)
+        ancestors.add(raw_id)
         try:
-            if self._write_scalar(node, active_cs, out):
-                return True
-            if not _is_container(node):
-                _raise_unsupported(node)
             h = factory()
             self._write_container(
                 node, active_cs, factory, ancestors, memo, canon_memo, keep_alive, norm_memo, h.update
@@ -867,10 +864,9 @@ class Equivalence:
             memo[(raw_id, active_cs)] = digest
             keep_alive.append(raw)
         finally:
+            ancestors.discard(raw_id)
             if added_norm:
                 ancestors.discard(node_id)
-            if pin_raw:
-                ancestors.discard(raw_id)
 
         out(_TAG_CONTAINER_DIGEST + digest)
         return False
